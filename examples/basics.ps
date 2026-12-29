@@ -1,0 +1,22 @@
+// PSL basics: variables, constants, formatting, conditionals, exec
+
+const var name u8[3] = "bro"
+const var num int = 331
+var greeting u8[] = "unlimited size of text!!"
+
+printstr("Hello!\n")
+printstr("Hi {1}! Your number is {2}.\n", .{name, num})
+printstr("{1}\n", .{greeting})
+
+if (name == "bro") {
+    printstr("Matched name: {1}\n", .{name})
+} else {
+    printstr("Unknown user\n")
+}
+
+if (num > 100) {
+    printstr("num is greater than 100\n")
+}
+
+exec("echo Running shell command from PSL")
+printstr("USER={1}\n", .{env("USER")})

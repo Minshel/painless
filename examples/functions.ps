@@ -1,0 +1,23 @@
+// PSL functions, return values, and @alias commands
+
+function greet(who) {
+    printstr("Hey, {1}!\n", .{who})
+}
+
+function add(a, b) {
+    return a + b
+}
+
+greet("world")
+greet("painless")
+
+const var total int = add(19, 23)
+printstr("19 + 23 = {1}\n", .{total})
+
+@alias
+function sysinfo() {
+    exec("uname -a")
+}
+
+// Can also be called directly inside PSL
+sysinfo()

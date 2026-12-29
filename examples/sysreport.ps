@@ -1,0 +1,107 @@
+// sysreport.ps - System info & health report written in PSL
+// Run with:       ./psl examples/sysreport.ps
+// Transpile with: ./psl -sh examples/sysreport.ps
+
+const var app_name u8[] = "painless-sysreport"
+const var version u8[3] = "1.0"
+const var max_checks int = 4
+
+env_var REPORT_USER = "{1}".{env("USER")}
+
+// Helper: draw a divider line using a range loop
+function divider() {
+    for (1...44) {
+        printstr("-")
+    }
+    printstr("\n")
+}
+
+// Helper: print a labeled key/value row using + and .{...} interpolation
+function kv(label, value) {
+    printstr("  " + label + ": {1}\n", .{value})
+}
+
+function header() {
+    divider()
+    printstr("  %s v%s\n" &(app_name, version))
+    divider()
+}
+
+function collect_system_info() {
+    var host u8[] = get("hostname")
+    var kernel u8[] = get("uname -sr")
+    var arch u8[] = get("uname -m")
+    var cwd u8[] = get("pwd")
+    var user u8[] = env("REPORT_USER")
+
+    printstr("[System]\n")
+    kv("Host", host)
+    kv("User", user)
+    kv("Kernel", kernel)
+    kv("Arch", arch)
+    kv("Directory", cwd)
+}
+
+function check_tools() {
+    printstr("\n[Toolchain Check]\n")
+    var passed int = 0
+    for (var i = 0, i < max_checks, i++) {
+        var tool u8[] = "sh"
+        if (i == 0) {
+            tool = "clang"
+        } else if (i == 1) {
+            tool = "bmake"
+        } else if (i == 2) {
+            tool = "git"
+        } else {
+            tool = "uname"
+        }
+
+        var rc int = exec("which " + tool + " >/dev/null 2>/dev/null")
+        if (rc == 0) {
+            passed++
+            printstr("  [OK]   %s\n" &(tool))
+        } else {
+            printstr("  [MISS] %s\n" &(tool))
+        }
+    }
+    return passed
+}
+
+function count_entries() {
+    printstr("\n[Workspace Entries]\n")
+    var n int = 0
+    var total_str u8[] = get("ls -1 | wc -l")
+    for {
+        n++
+        if (n == 1) {
+            printstr("  Files/dirs in cwd: %s\n" &(total_str))
+            break
+        }
+    }
+}
+
+// Disabled legacy function (ignored by PSL & commented in psl -sh)
+disable function legacy_banner() {
+    printstr("old banner\n")
+}
+
+@alias
+function report() {
+    exec("./psl examples/sysreport.ps")
+}
+
+// ---- Main execution ----
+header()
+collect_system_info()
+const var ok_count int = check_tools()
+count_entries()
+
+printstr("\n")
+divider()
+if (ok_count == max_checks) {
+    printstr("Result: %d/%d checks passed!\n" &(ok_count, max_checks))
+} else {
+    printstr("Result: {1}/{2} checks passed.\n", .{ok_count, max_checks})
+}
+divider()

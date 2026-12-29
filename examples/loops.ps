@@ -1,0 +1,24 @@
+// PSL loops: C-style, range, and infinite loop with break
+
+printstr("--- C-style for loop ---\n")
+for (var i = 0, i < 5, i++) {
+    printstr("i = {1}\n", .{i})
+}
+
+printstr("--- Range for loop ---\n")
+var count int = 0
+for (1...4) {
+    count++
+    printstr("tick {1}\n", .{count})
+}
+
+printstr("--- Infinite loop with break ---\n")
+var n int = 0
+for {
+    n++
+    if (n == 3) {
+        printstr("breaking at n = {1}\n", .{n})
+        break
+    }
+    printstr("looping n = {1}\n", .{n})
+}

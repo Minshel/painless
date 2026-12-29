@@ -1,0 +1,32 @@
+// Sample configuration file for painless shell
+// Copy to $USER_HOME/.painfile.ps (or $HOME/.painfile.ps)
+// Reload anytime with: reread
+
+const var shell_name u8[] = "painless"
+
+env_var EDITOR = "vi"
+env_var PATH = "{1}:/usr/local/bin".{env("PATH")}
+
+printstr("\nWelcome to {1}!\n", .{shell_name})
+
+// Custom shell prompt prefix
+@prefix
+function prompt() {
+    return "{1}@painless> ".{env("USER")}
+}
+
+@alias
+function cls() {
+    exec("clear")
+}
+
+@alias
+function ll() {
+    exec("ls -la")
+}
+
+@alias
+function proj() {
+    exec("pwd")
+    exec("ls -1")
+}
