@@ -127,8 +127,61 @@ static bool is_operator_start(const char *p) {
     return *p == '|' || *p == '&' || *p == ';' || *p == '<' || *p == '>';
 }
 
+typedef struct {
+    char  *delim;
+    size_t tok_idx; /* index of placeholder TOK_WORD in TokenList */
+} PendingHeredoc;
+
+static void consume_pending_heredocs(TokenList *tl, PendingHeredoc **pending,
+                                     size_t *pending_count, const char **pp) {
+    const char *p = *pp;
+    for (size_t i = 0; i < *pending_count; i++) {
+        StrBuf body;
+        sb_init(&body);
+        const char *delim = (*pending)[i].delim;
+        size_t dlen = strlen(delim);
+
+        while (*p) {
+            const char *line_start = p;
+            while (*p && *p != '\n') {
+                p++;
+            }
+            size_t line_len = (size_t)(p - line_start);
+            bool has_nl = (*p == '\n');
+            if (has_nl) {
+                p++;
+            }
+
+            /* Match delimiter line (ignore trailing '\r' if present) */
+            size_t cmp_len = line_len;
+            if (cmp_len > 0 && line_start[cmp_len - 1] == '\r') {
+                cmp_len--;
+            }
+            if (cmp_len == dlen && strncmp(line_start, delim, dlen) == 0) {
+                break;
+            }
+
+            sb_reserve(&body, line_len + (has_nl ? 1 : 0));
+            memcpy(body.data + body.len, line_start, line_len);
+            body.len += line_len;
+            if (has_nl) {
+                body.data[body.len++] = '\n';
+            }
+            body.data[body.len] = '\0';
+        }
+
+        free(tl->items[(*pending)[i].tok_idx].value);
+        tl->items[(*pending)[i].tok_idx].value = body.data;
+        free((*pending)[i].delim);
+    }
+    *pending_count = 0;
+    *pp = p;
+}
+
 TokenList painless_lex(const char *line, int *err) {
     TokenList tl = {NULL, 0, 0};
+    PendingHeredoc *pending = NULL;
+    size_t pending_count = 0, pending_cap = 0;
     const char *p = line;
 
     if (err) {
@@ -136,17 +189,30 @@ TokenList painless_lex(const char *line, int *err) {
     }
 
     while (*p) {
-        /* Skip whitespace */
-        while (*p && isspace((unsigned char)*p)) {
+        /* Skip horizontal whitespace */
+        while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\v' || *p == '\f')) {
             p++;
         }
         if (!*p) {
             break;
         }
 
+        /* Newline separates commands in multi-line input */
+        if (*p == '\n') {
+            p++;
+            if (pending_count > 0) {
+                consume_pending_heredocs(&tl, &pending, &pending_count, &p);
+            }
+            tl_push(&tl, TOK_SEMI, NULL);
+            continue;
+        }
+
         /* Comment until end of line */
         if (*p == '#') {
-            break;
+            while (*p && *p != '\n') {
+                p++;
+            }
+            continue;
         }
 
         /* Operators */
@@ -176,8 +242,54 @@ TokenList painless_lex(const char *line, int *err) {
             continue;
         }
         if (*p == '<') {
-            tl_push(&tl, TOK_REDIR_IN, NULL);
-            p++;
+            if (p[1] == '<') {
+                tl_push(&tl, TOK_HEREDOC, NULL);
+                p += 2;
+                while (*p == ' ' || *p == '\t') {
+                    p++;
+                }
+                /* Read heredoc delimiter word (handles 'EOF', "EOF", EOF) */
+                StrBuf db;
+                sb_init(&db);
+                while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' &&
+                       !is_operator_start(p)) {
+                    if (*p == '\'' || *p == '"') {
+                        char q = *p++;
+                        while (*p && *p != q) {
+                            sb_push(&db, *p++);
+                        }
+                        if (*p == q) {
+                            p++;
+                        }
+                    } else if (*p == '\\' && p[1]) {
+                        p++;
+                        sb_push(&db, *p++);
+                    } else {
+                        sb_push(&db, *p++);
+                    }
+                }
+                if (db.len == 0) {
+                    fprintf(stderr, "painless: syntax error: expected delimiter after '<<'\n");
+                    free(db.data);
+                    for (size_t i = 0; i < pending_count; i++) free(pending[i].delim);
+                    free(pending);
+                    painless_tokens_free(&tl);
+                    if (err) *err = 1;
+                    return tl;
+                }
+                size_t ph_idx = tl.count;
+                tl_push(&tl, TOK_WORD, painless_strdup(""));
+                if (pending_count == pending_cap) {
+                    pending_cap = pending_cap ? pending_cap * 2 : 4;
+                    pending = painless_xrealloc(pending, pending_cap * sizeof(PendingHeredoc));
+                }
+                pending[pending_count].delim = db.data;
+                pending[pending_count].tok_idx = ph_idx;
+                pending_count++;
+            } else {
+                tl_push(&tl, TOK_REDIR_IN, NULL);
+                p++;
+            }
             continue;
         }
         if (*p == '>') {
@@ -229,6 +341,8 @@ TokenList painless_lex(const char *line, int *err) {
                 if (*p != '\'') {
                     fprintf(stderr, "painless: syntax error: unterminated single quote\n");
                     free(sb.data);
+                    for (size_t i = 0; i < pending_count; i++) free(pending[i].delim);
+                    free(pending);
                     painless_tokens_free(&tl);
                     if (err) {
                         *err = 1;
@@ -253,6 +367,8 @@ TokenList painless_lex(const char *line, int *err) {
                 if (*p != '"') {
                     fprintf(stderr, "painless: syntax error: unterminated double quote\n");
                     free(sb.data);
+                    for (size_t i = 0; i < pending_count; i++) free(pending[i].delim);
+                    free(pending);
                     painless_tokens_free(&tl);
                     if (err) {
                         *err = 1;
@@ -278,6 +394,10 @@ TokenList painless_lex(const char *line, int *err) {
         tl_push(&tl, TOK_WORD, sb.data);
     }
 
+    for (size_t i = 0; i < pending_count; i++) {
+        free(pending[i].delim);
+    }
+    free(pending);
     tl_push(&tl, TOK_EOF, NULL);
     return tl;
 }

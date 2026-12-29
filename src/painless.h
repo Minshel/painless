@@ -18,6 +18,7 @@ typedef enum {
     TOK_AND,        /* &&  */
     TOK_OR,         /* ||  */
     TOK_REDIR_IN,   /* <   */
+    TOK_HEREDOC,    /* <<  */
     TOK_REDIR_OUT,  /* >   */
     TOK_REDIR_APP,  /* >>  */
     TOK_REDIR_ERR,  /* 2>  */

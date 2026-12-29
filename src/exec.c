@@ -45,6 +45,50 @@ static int apply_redirs(const Command *cmd) {
                 fd = open(r->target, O_RDONLY);
                 target_fd = STDIN_FILENO;
                 break;
+            case TOK_HEREDOC: {
+                int hp[2];
+                if (pipe(hp) < 0) {
+                    perror("painless: pipe");
+                    return -1;
+                }
+                size_t hlen = r->target ? strlen(r->target) : 0;
+                if (hlen <= 65536) {
+                    const char *wp = r->target;
+                    size_t left = hlen;
+                    while (left > 0) {
+                        ssize_t w = write(hp[1], wp, left);
+                        if (w < 0) {
+                            if (errno == EINTR) continue;
+                            break;
+                        }
+                        wp += w;
+                        left -= (size_t)w;
+                    }
+                    close(hp[1]);
+                } else {
+                    pid_t wpid = fork();
+                    if (wpid == 0) {
+                        close(hp[0]);
+                        const char *wp = r->target;
+                        size_t left = hlen;
+                        while (left > 0) {
+                            ssize_t w = write(hp[1], wp, left);
+                            if (w < 0) {
+                                if (errno == EINTR) continue;
+                                break;
+                            }
+                            wp += w;
+                            left -= (size_t)w;
+                        }
+                        close(hp[1]);
+                        _exit(0);
+                    }
+                    close(hp[1]);
+                }
+                fd = hp[0];
+                target_fd = STDIN_FILENO;
+                break;
+            }
             case TOK_REDIR_OUT:
                 fd = open(r->target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
                 target_fd = STDOUT_FILENO;

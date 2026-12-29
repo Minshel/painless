@@ -4,8 +4,8 @@
 #include <stdlib.h>
 
 static bool is_redir(TokenType t) {
-    return t == TOK_REDIR_IN || t == TOK_REDIR_OUT || t == TOK_REDIR_APP ||
-           t == TOK_REDIR_ERR || t == TOK_REDIR_EAPP;
+    return t == TOK_REDIR_IN || t == TOK_HEREDOC || t == TOK_REDIR_OUT ||
+           t == TOK_REDIR_APP || t == TOK_REDIR_ERR || t == TOK_REDIR_EAPP;
 }
 
 static void cmd_init(Command *cmd) {
