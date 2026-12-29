@@ -10,6 +10,80 @@
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
+#include <wchar.h>
+
+/* Step backward one UTF-8 codepoint */
+static size_t utf8_prev(const char *buf, size_t pos) {
+    if (pos == 0) {
+        return 0;
+    }
+    pos--;
+    while (pos > 0 && (((unsigned char)buf[pos]) & 0xC0) == 0x80) {
+        pos--;
+    }
+    return pos;
+}
+
+/* Step forward one UTF-8 codepoint */
+static size_t utf8_next(const char *buf, size_t len, size_t pos) {
+    if (pos >= len) {
+        return len;
+    }
+    pos++;
+    while (pos < len && (((unsigned char)buf[pos]) & 0xC0) == 0x80) {
+        pos++;
+    }
+    return pos;
+}
+
+/* Expected byte length of a UTF-8 sequence from its leading byte */
+static size_t utf8_seq_len(unsigned char c) {
+    if ((c & 0x80) == 0x00) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+/* Display column width of a UTF-8 slice (ignoring ANSI CSI escape sequences) */
+static size_t utf8_display_width(const char *s, size_t len) {
+    size_t cols = 0;
+    size_t i = 0;
+    mbstate_t st;
+    memset(&st, 0, sizeof(st));
+
+    while (i < len) {
+        unsigned char b = (unsigned char)s[i];
+        if (b == 0x1B && i + 1 < len && s[i + 1] == '[') {
+            i += 2;
+            while (i < len && !((unsigned char)s[i] >= 0x40 && (unsigned char)s[i] <= 0x7E)) {
+                i++;
+            }
+            if (i < len) i++;
+            continue;
+        }
+        if (b < 0x80) {
+            cols++;
+            i++;
+            continue;
+        }
+        wchar_t wc = 0;
+        size_t consumed = mbrtowc(&wc, s + i, len - i, &st);
+        if (consumed == (size_t)-1 || consumed == (size_t)-2 || consumed == 0) {
+            memset(&st, 0, sizeof(st));
+            /* Fallback: advance past one UTF-8 codepoint and count as 1 column */
+            i = utf8_next(s, len, i);
+            cols++;
+            continue;
+        }
+        int w = wcwidth(wc);
+        if (w > 0) {
+            cols += (size_t)w;
+        }
+        i += consumed;
+    }
+    return cols;
+}
 
 static struct termios g_orig_termios;
 static bool g_raw_active = false;
@@ -74,7 +148,6 @@ void painless_history_add(const char *line) {
     if (!line || !*line) {
         return;
     }
-    /* Skip whitespace-only lines */
     const char *p = line;
     while (*p && isspace((unsigned char)*p)) {
         p++;
@@ -82,7 +155,6 @@ void painless_history_add(const char *line) {
     if (!*p) {
         return;
     }
-    /* Avoid duplicate consecutive entries */
     if (g_shell.history_count > 0 &&
         strcmp(g_shell.history[g_shell.history_count - 1], line) == 0) {
         return;
@@ -185,30 +257,120 @@ void painless_history_free(void) {
     g_shell.history_cap = 0;
 }
 
-/* Visible column width of prompt (ignoring ANSI CSI escape sequences) */
-static size_t visible_prompt_len(const char *prompt) {
-    size_t cols = 0;
-    for (const unsigned char *p = (const unsigned char *)prompt; p && *p; p++) {
-        if (*p == 0x1B && p[1] == '[') {
-            p += 2;
-            while (*p && !(*p >= 0x40 && *p <= 0x7E)) {
-                p++;
-            }
-            if (!*p) break;
-            continue;
+/* Completion list */
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} MatchList;
+
+static void ml_add_unique(MatchList *ml, const char *s) {
+    for (size_t i = 0; i < ml->count; i++) {
+        if (strcmp(ml->items[i], s) == 0) {
+            return;
         }
-        /* Skip UTF-8 continuation bytes */
-        if ((*p & 0xC0) == 0x80) {
-            continue;
-        }
-        cols++;
     }
-    return cols;
+    if (ml->count == ml->cap) {
+        ml->cap = ml->cap ? ml->cap * 2 : 16;
+        ml->items = painless_xrealloc(ml->items, ml->cap * sizeof(char *));
+    }
+    ml->items[ml->count++] = painless_strdup(s);
 }
 
-/* Multi-line aware redraw */
+static void ml_free(MatchList *ml) {
+    for (size_t i = 0; i < ml->count; i++) {
+        free(ml->items[i]);
+    }
+    free(ml->items);
+    ml->items = NULL;
+    ml->count = 0;
+    ml->cap = 0;
+}
+
+static int cmp_strptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+/* Built-in fallback suggestions for common commands/subcommands */
+static const char *const BUILTIN_SUGGESTIONS[] = {
+    "git add .",
+    "git add ",
+    "git commit -m \"\"",
+    "git status",
+    "git push",
+    "git pull",
+    "git clone ",
+    "git checkout ",
+    "git switch ",
+    "git branch",
+    "git diff",
+    "git log --oneline",
+    "git init",
+    "git remote -v",
+    "bmake clean && bmake",
+    "bmake install",
+    "sudo xbps-install -S ",
+    "sudo xbps-remove ",
+    "exec -sh ",
+    "~~ reread",
+    "~~ -v",
+    "reread",
+    "ls -la",
+    "mkdir -p ",
+    "chmod +x ",
+    "rm -rf ",
+    NULL
+};
+
+/* Find most recent history entry (or built-in command hint) starting with buf */
+static const char *find_suggestion(const char *buf, size_t len, size_t pos) {
+    if (len == 0 || pos != len) {
+        return NULL;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == '\n') {
+            return NULL;
+        }
+    }
+    for (size_t i = g_shell.history_count; i > 0; i--) {
+        const char *h = g_shell.history[i - 1];
+        if (strchr(h, '\n')) {
+            continue;
+        }
+        size_t hlen = strlen(h);
+        if (hlen > len && strncmp(h, buf, len) == 0) {
+            return h + len;
+        }
+    }
+    for (size_t i = 0; BUILTIN_SUGGESTIONS[i] != NULL; i++) {
+        const char *s = BUILTIN_SUGGESTIONS[i];
+        size_t slen = strlen(s);
+        if (slen > len && strncmp(s, buf, len) == 0) {
+            return s + len;
+        }
+    }
+    return NULL;
+}
+
+/* Visible column width of prompt (ignoring ANSI CSI escape sequences) */
+static size_t visible_prompt_len(const char *prompt) {
+    return prompt ? utf8_display_width(prompt, strlen(prompt)) : 0;
+}
+
+/* Interactive completion menu state */
+typedef struct {
+    bool      active;
+    MatchList matches;
+    size_t    selected;
+    size_t    word_start;
+    size_t    word_len;
+} CompMenu;
+
+/* Multi-line + ghost-suggestion + interactive-menu redraw */
 static void refresh_line(const char *prompt, const char *buf, size_t len, size_t pos,
-                         size_t *prev_cursor_row) {
+                         size_t *prev_cursor_row, const CompMenu *menu) {
     char move[64];
 
     if (*prev_cursor_row > 0) {
@@ -236,7 +398,17 @@ static void refresh_line(const char *prompt, const char *buf, size_t len, size_t
         write_str(buf + start, len - start);
     }
 
-    /* Compute cursor row & col */
+    /* Render semi-transparent history suggestion when cursor is at end & menu closed */
+    if (!menu || !menu->active) {
+        const char *ghost = find_suggestion(buf, len, pos);
+        if (ghost && *ghost) {
+            write_str("\033[90m", 5);
+            write_str(ghost, strlen(ghost));
+            write_str("\033[0m", 4);
+        }
+    }
+
+    /* Compute cursor row & col in buffer */
     size_t cur_row = 0;
     size_t line_start = 0;
     for (size_t i = 0; i < pos; i++) {
@@ -246,11 +418,49 @@ static void refresh_line(const char *prompt, const char *buf, size_t len, size_t
         }
     }
     size_t cur_col = (cur_row == 0)
-                         ? visible_prompt_len(prompt) + pos
-                         : (pos - line_start);
+                         ? visible_prompt_len(prompt) + utf8_display_width(buf, pos)
+                         : utf8_display_width(buf + line_start, pos - line_start);
 
-    if (cur_row < total_rows) {
-        int m = snprintf(move, sizeof(move), "\033[%zuA", total_rows - cur_row);
+    /* Render interactive completion TUI menu below the input lines */
+    size_t menu_rows = 0;
+    if (menu && menu->active && menu->matches.count > 0) {
+        size_t max_show = 10;
+        size_t count = menu->matches.count;
+        size_t win_start = 0;
+        if (count > max_show) {
+            if (menu->selected >= max_show) {
+                win_start = menu->selected - max_show + 1;
+            }
+        }
+        size_t win_end = win_start + max_show;
+        if (win_end > count) win_end = count;
+
+        for (size_t i = win_start; i < win_end; i++) {
+            write_str("\r\n", 2);
+            menu_rows++;
+            if (i == menu->selected) {
+                write_str("\033[7m> ", 6);
+                write_str(menu->matches.items[i], strlen(menu->matches.items[i]));
+                write_str(" \033[0m", 5);
+            } else {
+                write_str("  ", 2);
+                write_str(menu->matches.items[i], strlen(menu->matches.items[i]));
+            }
+        }
+        if (count > max_show) {
+            char footer[64];
+            int fl = snprintf(footer, sizeof(footer), "\r\n\033[90m  [%zu/%zu]\033[0m",
+                              menu->selected + 1, count);
+            if (fl > 0) {
+                write_str(footer, (size_t)fl);
+                menu_rows++;
+            }
+        }
+    }
+
+    size_t bottom_row = total_rows + menu_rows;
+    if (cur_row < bottom_row) {
+        int m = snprintf(move, sizeof(move), "\033[%zuA", bottom_row - cur_row);
         if (m > 0) write_str(move, (size_t)m);
     }
     write_str("\r", 1);
@@ -289,54 +499,55 @@ static void buf_insert(char **buf, size_t *cap, size_t *len, size_t *pos, const 
     *pos += slen;
 }
 
-/* Simple completion list */
-typedef struct {
-    char **items;
-    size_t count;
-    size_t cap;
-} MatchList;
-
-static void ml_add_unique(MatchList *ml, const char *s) {
-    for (size_t i = 0; i < ml->count; i++) {
-        if (strcmp(ml->items[i], s) == 0) {
-            return;
-        }
+static void menu_close(CompMenu *menu) {
+    if (menu->active) {
+        ml_free(&menu->matches);
+        menu->active = false;
+        menu->selected = 0;
+        menu->word_start = 0;
+        menu->word_len = 0;
     }
-    if (ml->count == ml->cap) {
-        ml->cap = ml->cap ? ml->cap * 2 : 16;
-        ml->items = painless_xrealloc(ml->items, ml->cap * sizeof(char *));
-    }
-    ml->items[ml->count++] = painless_strdup(s);
 }
 
-static void ml_free(MatchList *ml) {
-    for (size_t i = 0; i < ml->count; i++) {
-        free(ml->items[i]);
+static void menu_apply_selection(CompMenu *menu, char **buf, size_t *cap, size_t *len, size_t *pos) {
+    if (!menu->active || menu->matches.count == 0) {
+        return;
     }
-    free(ml->items);
+    const char *m = menu->matches.items[menu->selected];
+    size_t mlen = strlen(m);
+    size_t start = menu->word_start;
+    size_t old_wlen = menu->word_len;
+
+    /* Remove original word fragment */
+    memmove(*buf + start, *buf + start + old_wlen, *len - (start + old_wlen) + 1);
+    *len -= old_wlen;
+    *pos = start;
+
+    /* Insert selected match (and space if not a directory) */
+    buf_insert(buf, cap, len, pos, m, mlen);
+    if (mlen > 0 && m[mlen - 1] != '/') {
+        buf_insert(buf, cap, len, pos, " ", 1);
+    }
+    menu_close(menu);
 }
 
-static int cmp_strptr(const void *a, const void *b) {
-    const char *sa = *(const char *const *)a;
-    const char *sb = *(const char *const *)b;
-    return strcmp(sa, sb);
-}
-
-static void complete_word(const char *prompt, char **buf, size_t *cap, size_t *len,
-                          size_t *pos, size_t *prev_cursor_row) {
-    size_t start = *pos;
-    while (start > 0 && !isspace((unsigned char)(*buf)[start - 1]) &&
-           (*buf)[start - 1] != '|' && (*buf)[start - 1] != ';' &&
-           (*buf)[start - 1] != '&') {
+static void collect_matches(const char *buf, size_t pos, size_t *out_start, size_t *out_wlen,
+                            MatchList *ml) {
+    size_t start = pos;
+    while (start > 0 && !isspace((unsigned char)buf[start - 1]) &&
+           buf[start - 1] != '|' && buf[start - 1] != ';' &&
+           buf[start - 1] != '&') {
         start--;
     }
 
-    size_t wlen = *pos - start;
-    char *word = painless_strndup(*buf + start, wlen);
+    size_t wlen = pos - start;
+    char *word = painless_strndup(buf + start, wlen);
+    *out_start = start;
+    *out_wlen = wlen;
 
     bool is_cmd = true;
     for (size_t i = 0; i < start; i++) {
-        char c = (*buf)[i];
+        char c = buf[i];
         if (!isspace((unsigned char)c)) {
             if (c == '|' || c == ';' || c == '&' || c == '\n') {
                 is_cmd = true;
@@ -349,17 +560,15 @@ static void complete_word(const char *prompt, char **buf, size_t *cap, size_t *l
         is_cmd = false;
     }
 
-    MatchList ml = {NULL, 0, 0};
-
     if (is_cmd) {
         static const char *const builtins[] = {
             "cd", "pwd", "echo", "export", "unset", "env",
             "alias", "unalias", "type", "history", "source",
-            "reread", "clear", "help", "exit", "jobs", NULL
+            "reread", "~~", "exec", "clear", "help", "exit", "jobs", NULL
         };
         for (size_t i = 0; builtins[i]; i++) {
             if (strncmp(builtins[i], word, wlen) == 0) {
-                ml_add_unique(&ml, builtins[i]);
+                ml_add_unique(ml, builtins[i]);
             }
         }
         const char *path = getenv("PATH");
@@ -376,7 +585,7 @@ static void complete_word(const char *prompt, char **buf, size_t *cap, size_t *l
                         char full[PATH_MAX];
                         snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
                         if (access(full, X_OK) == 0) {
-                            ml_add_unique(&ml, de->d_name);
+                            ml_add_unique(ml, de->d_name);
                         }
                     }
                 }
@@ -410,7 +619,7 @@ static void complete_word(const char *prompt, char **buf, size_t *cap, size_t *l
                             full[fl + 1] = '\0';
                         }
                     }
-                    ml_add_unique(&ml, full);
+                    ml_add_unique(ml, full);
                 }
             }
             closedir(d);
@@ -418,41 +627,9 @@ static void complete_word(const char *prompt, char **buf, size_t *cap, size_t *l
         free(dir_part);
     }
 
-    if (ml.count == 1) {
-        const char *m = ml.items[0];
-        size_t mlen = strlen(m);
-        if (mlen > wlen) {
-            buf_insert(buf, cap, len, pos, m + wlen, mlen - wlen);
-            if (m[mlen - 1] != '/') {
-                buf_insert(buf, cap, len, pos, " ", 1);
-            }
-        }
-        refresh_line(prompt, *buf, *len, *pos, prev_cursor_row);
-    } else if (ml.count > 1) {
-        qsort(ml.items, ml.count, sizeof(char *), cmp_strptr);
-        size_t lcp = strlen(ml.items[0]);
-        for (size_t i = 1; i < ml.count; i++) {
-            size_t j = 0;
-            while (j < lcp && ml.items[i][j] == ml.items[0][j]) {
-                j++;
-            }
-            lcp = j;
-        }
-        if (lcp > wlen) {
-            buf_insert(buf, cap, len, pos, ml.items[0] + wlen, lcp - wlen);
-        } else {
-            write_str("\r\n", 2);
-            for (size_t i = 0; i < ml.count; i++) {
-                write_str(ml.items[i], strlen(ml.items[i]));
-                write_str("  ", 2);
-            }
-            write_str("\r\n", 2);
-            *prev_cursor_row = 0;
-        }
-        refresh_line(prompt, *buf, *len, *pos, prev_cursor_row);
+    if (ml->count > 1) {
+        qsort(ml->items, ml->count, sizeof(char *), cmp_strptr);
     }
-
-    ml_free(&ml);
     free(word);
 }
 
@@ -501,10 +678,10 @@ char *painless_readline(const char *prompt) {
     char *buf = painless_xmalloc(cap);
     buf[0] = '\0';
 
-    /* History navigation state */
     size_t hist_idx = g_shell.history_count;
     char *saved_draft = NULL;
     bool in_paste = false;
+    CompMenu menu = {0};
 
     write_str(prompt, strlen(prompt));
 
@@ -515,6 +692,7 @@ char *painless_readline(const char *prompt) {
             if (r < 0 && errno == EINTR) {
                 continue;
             }
+            menu_close(&menu);
             free(saved_draft);
             free(buf);
             disable_raw_mode();
@@ -530,7 +708,7 @@ char *painless_readline(const char *prompt) {
                     read_csi_seq(seq, sizeof(seq));
                     if (strcmp(seq, "201~") == 0) {
                         in_paste = false;
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
                     }
                 }
                 continue;
@@ -548,7 +726,13 @@ char *painless_readline(const char *prompt) {
         }
 
         if (c == '\r' || c == '\n') {
-            /* Move cursor to the last line before printing newline so lower lines stay intact */
+            if (menu.active) {
+                menu_apply_selection(&menu, &buf, &cap, &len, &pos);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                continue;
+            }
+            /* Clear any trailing ghost suggestion and move to last line */
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, NULL);
             size_t total_rows = 0;
             for (size_t i = 0; i < len; i++) {
                 if (buf[i] == '\n') total_rows++;
@@ -558,13 +742,20 @@ char *painless_readline(const char *prompt) {
                 int m = snprintf(move, sizeof(move), "\033[%zuB", total_rows - prev_cursor_row);
                 if (m > 0) write_str(move, (size_t)m);
             }
-            write_str("\r\n", 2);
+            /* Erase ghost text past end of line if cursor is on last line */
+            write_str("\033[K\r\n", 5);
+            menu_close(&menu);
             free(saved_draft);
             disable_raw_mode();
             return buf;
         }
 
         if (c == 3) { /* Ctrl-C */
+            if (menu.active) {
+                menu_close(&menu);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                continue;
+            }
             write_str("^C\r\n", 4);
             free(saved_draft);
             saved_draft = NULL;
@@ -574,11 +765,12 @@ char *painless_readline(const char *prompt) {
             prev_cursor_row = 0;
             buf[0] = '\0';
             g_shell.last_status = 130;
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
             continue;
         }
 
         if (c == 4) { /* Ctrl-D */
+            menu_close(&menu);
             if (len == 0) {
                 write_str("\r\n", 2);
                 free(saved_draft);
@@ -587,61 +779,97 @@ char *painless_readline(const char *prompt) {
                 return NULL;
             }
             if (pos < len) {
-                memmove(buf + pos, buf + pos + 1, len - pos);
-                len--;
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                size_t next = utf8_next(buf, len, pos);
+                memmove(buf + pos, buf + next, len - next + 1);
+                len -= (next - pos);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
             }
             continue;
         }
 
-        if (c == 127 || c == '\b') { /* Backspace */
+        if (c == '\t') { /* Tab: open interactive completion TUI or cycle forward */
+            if (menu.active) {
+                menu.selected = (menu.selected + 1) % menu.matches.count;
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                continue;
+            }
+            MatchList ml = {NULL, 0, 0};
+            size_t wstart = 0, wlen = 0;
+            collect_matches(buf, pos, &wstart, &wlen, &ml);
+            if (ml.count == 1) {
+                const char *m = ml.items[0];
+                size_t mlen = strlen(m);
+                if (mlen > wlen) {
+                    buf_insert(&buf, &cap, &len, &pos, m + wlen, mlen - wlen);
+                    if (m[mlen - 1] != '/') {
+                        buf_insert(&buf, &cap, &len, &pos, " ", 1);
+                    }
+                }
+                ml_free(&ml);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+            } else if (ml.count > 1) {
+                menu.active = true;
+                menu.matches = ml;
+                menu.selected = 0;
+                menu.word_start = wstart;
+                menu.word_len = wlen;
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+            } else {
+                ml_free(&ml);
+            }
+            continue;
+        }
+
+        if (c == 127 || c == '\b') { /* Backspace (UTF-8 aware) */
+            menu_close(&menu);
             if (pos > 0) {
-                memmove(buf + pos - 1, buf + pos, len - pos + 1);
-                pos--;
-                len--;
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                size_t prev = utf8_prev(buf, pos);
+                memmove(buf + prev, buf + pos, len - pos + 1);
+                len -= (pos - prev);
+                pos = prev;
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
             }
             continue;
         }
 
-        if (c == '\t') { /* Tab completion */
-            complete_word(prompt, &buf, &cap, &len, &pos, &prev_cursor_row);
-            continue;
-        }
-
-        if (c == 1) { /* Ctrl-A: start of current line */
+        if (c == 1) { /* Ctrl-A */
+            menu_close(&menu);
             while (pos > 0 && buf[pos - 1] != '\n') pos--;
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
             continue;
         }
 
-        if (c == 5) { /* Ctrl-E: end of current line */
+        if (c == 5) { /* Ctrl-E */
+            menu_close(&menu);
             while (pos < len && buf[pos] != '\n') pos++;
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
             continue;
         }
 
-        if (c == 11) { /* Ctrl-K: kill to end of line */
+        if (c == 11) { /* Ctrl-K */
+            menu_close(&menu);
             size_t end = pos;
             while (end < len && buf[end] != '\n') end++;
             if (end == pos && end < len) end++;
             memmove(buf + pos, buf + end, len - end + 1);
             len -= (end - pos);
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
             continue;
         }
 
-        if (c == 21) { /* Ctrl-U: kill to start of current line */
+        if (c == 21) { /* Ctrl-U */
+            menu_close(&menu);
             size_t start = pos;
             while (start > 0 && buf[start - 1] != '\n') start--;
             memmove(buf + start, buf + pos, len - pos + 1);
             len -= (pos - start);
             pos = start;
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
             continue;
         }
 
-        if (c == 23) { /* Ctrl-W: delete previous word */
+        if (c == 23) { /* Ctrl-W */
+            menu_close(&menu);
             size_t old_pos = pos;
             while (pos > 0 && isspace((unsigned char)buf[pos - 1])) {
                 pos--;
@@ -651,26 +879,34 @@ char *painless_readline(const char *prompt) {
             }
             memmove(buf + pos, buf + old_pos, len - old_pos + 1);
             len -= (old_pos - pos);
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
             continue;
         }
 
-        if (c == 12) { /* Ctrl-L: clear screen */
-            write_str("\033[2J\033[H", 7);
+        if (c == 12) { /* Ctrl-L */
+            menu_close(&menu);
+            write_str("\033[H\033[2J\033[3J", 11);
             prev_cursor_row = 0;
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
             continue;
         }
 
         if (c == 27) { /* Escape sequence */
             unsigned char first = 0;
-            if (read(STDIN_FILENO, &first, 1) != 1) continue;
+            if (read(STDIN_FILENO, &first, 1) != 1) {
+                if (menu.active) {
+                    menu_close(&menu);
+                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                }
+                continue;
+            }
 
-            /* Alt+Enter fallback: ESC followed by CR or LF inserts newline */
+            /* Alt+Enter fallback */
             if (first == '\r' || first == '\n') {
+                menu_close(&menu);
                 char nl = '\n';
                 buf_insert(&buf, &cap, &len, &pos, &nl, 1);
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
                 continue;
             }
 
@@ -680,69 +916,129 @@ char *painless_readline(const char *prompt) {
 
                 /* Bracketed paste start */
                 if (strcmp(seq, "200~") == 0) {
+                    menu_close(&menu);
                     in_paste = true;
                     continue;
                 }
-                /* Shift+Enter (Kitty CSI u: ESC[13;2u, xterm modifyOtherKeys: ESC[27;2;13~) */
-                if (strcmp(seq, "13;2u") == 0 || strcmp(seq, "27;2;13~") == 0) {
-                    char nl = '\n';
-                    buf_insert(&buf, &cap, &len, &pos, &nl, 1);
-                    refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                /* Ctrl+Tab: accept inline history suggestion */
+                if (strcmp(seq, "9;5u") == 0 || strcmp(seq, "27;5;9~") == 0) {
+                    menu_close(&menu);
+                    const char *ghost = find_suggestion(buf, len, pos);
+                    if (ghost && *ghost) {
+                        buf_insert(&buf, &cap, &len, &pos, ghost, strlen(ghost));
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    }
                     continue;
                 }
-                if (strcmp(seq, "3~") == 0) { /* Delete */
+                /* Shift+Tab: previous item in completion menu */
+                if (strcmp(seq, "Z") == 0) {
+                    if (menu.active && menu.matches.count > 0) {
+                        menu.selected = (menu.selected == 0)
+                                            ? menu.matches.count - 1
+                                            : menu.selected - 1;
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    }
+                    continue;
+                }
+                /* Shift+Enter */
+                if (strcmp(seq, "13;2u") == 0 || strcmp(seq, "27;2;13~") == 0) {
+                    menu_close(&menu);
+                    char nl = '\n';
+                    buf_insert(&buf, &cap, &len, &pos, &nl, 1);
+                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    continue;
+                }
+                if (strcmp(seq, "3~") == 0) { /* Delete (UTF-8 aware) */
+                    menu_close(&menu);
                     if (pos < len) {
-                        memmove(buf + pos, buf + pos + 1, len - pos);
-                        len--;
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                        size_t next = utf8_next(buf, len, pos);
+                        memmove(buf + pos, buf + next, len - next + 1);
+                        len -= (next - pos);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
                     }
                 } else if (strcmp(seq, "1~") == 0 || strcmp(seq, "7~") == 0 ||
                            strcmp(seq, "H") == 0) { /* Home */
+                    menu_close(&menu);
                     while (pos > 0 && buf[pos - 1] != '\n') pos--;
-                    refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
                 } else if (strcmp(seq, "4~") == 0 || strcmp(seq, "8~") == 0 ||
                            strcmp(seq, "F") == 0) { /* End */
+                    menu_close(&menu);
                     while (pos < len && buf[pos] != '\n') pos++;
-                    refresh_line(prompt, buf, len, pos, &prev_cursor_row);
-                } else if (strcmp(seq, "A") == 0) { /* Up: previous history */
-                    if (g_shell.history_count > 0 && hist_idx > 0) {
+                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                } else if (strcmp(seq, "A") == 0) { /* Up */
+                    if (menu.active) {
+                        menu.selected = (menu.selected == 0)
+                                            ? menu.matches.count - 1
+                                            : menu.selected - 1;
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    } else if (g_shell.history_count > 0 && hist_idx > 0) {
                         if (hist_idx == g_shell.history_count) {
                             free(saved_draft);
                             saved_draft = painless_strdup(buf);
                         }
                         hist_idx--;
                         buf_replace(&buf, &cap, &len, &pos, g_shell.history[hist_idx]);
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
                     }
-                } else if (strcmp(seq, "B") == 0) { /* Down: next history */
-                    if (hist_idx < g_shell.history_count) {
+                } else if (strcmp(seq, "B") == 0) { /* Down */
+                    if (menu.active) {
+                        menu.selected = (menu.selected + 1) % menu.matches.count;
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    } else if (hist_idx < g_shell.history_count) {
                         hist_idx++;
                         if (hist_idx == g_shell.history_count) {
                             buf_replace(&buf, &cap, &len, &pos, saved_draft ? saved_draft : "");
                         } else {
                             buf_replace(&buf, &cap, &len, &pos, g_shell.history[hist_idx]);
                         }
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
                     }
                 } else if (strcmp(seq, "C") == 0) { /* Right */
-                    if (pos < len) {
-                        pos++;
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                    if (menu.active) {
+                        menu.selected = (menu.selected + 1) % menu.matches.count;
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    } else if (pos < len) {
+                        pos = utf8_next(buf, len, pos);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    } else {
+                        /* Accept ghost suggestion with Right arrow at end of line */
+                        const char *ghost = find_suggestion(buf, len, pos);
+                        if (ghost && *ghost) {
+                            buf_insert(&buf, &cap, &len, &pos, ghost, strlen(ghost));
+                            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        }
                     }
                 } else if (strcmp(seq, "D") == 0) { /* Left */
-                    if (pos > 0) {
-                        pos--;
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+                    if (menu.active) {
+                        menu.selected = (menu.selected == 0)
+                                            ? menu.matches.count - 1
+                                            : menu.selected - 1;
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    } else if (pos > 0) {
+                        pos = utf8_prev(buf, pos);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
                     }
                 }
             }
             continue;
         }
 
-        if (c >= 32 || c == 0x80) {
-            char ch = (char)c;
-            buf_insert(&buf, &cap, &len, &pos, &ch, 1);
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row);
+        if (c >= 32) {
+            menu_close(&menu);
+            char ubuf[4];
+            size_t need = utf8_seq_len(c);
+            size_t got = 1;
+            ubuf[0] = (char)c;
+            while (got < need) {
+                unsigned char cont = 0;
+                if (read(STDIN_FILENO, &cont, 1) != 1) {
+                    break;
+                }
+                ubuf[got++] = (char)cont;
+            }
+            buf_insert(&buf, &cap, &len, &pos, ubuf, got);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
         }
     }
 }

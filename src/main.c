@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <locale.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,7 @@ ShellState g_shell = {
     .job_count     = 0,
     .job_cap       = 0,
     .next_job_id   = 1,
+    .self_path     = NULL,
 };
 
 void *painless_xmalloc(size_t n) {
@@ -211,14 +213,28 @@ static void cleanup_shell(void) {
         free(g_shell.jobs[i].cmd);
     }
     free(g_shell.jobs);
+    free(g_shell.self_path);
     psl_reset_env();
     painless_aliases_free();
     painless_history_free();
 }
 
 int main(int argc, char **argv) {
-    /* Keep SHELL consistent */
-    setenv("SHELL", argv[0], 0);
+    /* Enable UTF-8 locale for Cyrillic and all Unicode languages */
+    setlocale(LC_ALL, "");
+
+    /* Resolve path to the running painless binary for `~~` */
+    if (argc > 0 && argv[0]) {
+        char resolved[PATH_MAX];
+        ssize_t rlen = readlink("/proc/self/exe", resolved, sizeof(resolved) - 1);
+        if (rlen > 0) {
+            resolved[rlen] = '\0';
+            g_shell.self_path = painless_strdup(resolved);
+        } else {
+            g_shell.self_path = painless_strdup(argv[0]);
+        }
+        setenv("SHELL", g_shell.self_path, 0);
+    }
 
     /* Mode 1: painless -c "command" */
     if (argc >= 3 && strcmp(argv[1], "-c") == 0) {

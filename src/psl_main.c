@@ -2,6 +2,7 @@
 #include "psl.h"
 
 #include <errno.h>
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,6 +111,9 @@ static void print_usage(void) {
 }
 
 int main(int argc, char **argv) {
+    /* Enable UTF-8 locale for Cyrillic and all Unicode languages */
+    setlocale(LC_ALL, "");
+
     if (argc < 2) {
         print_usage();
         return 1;

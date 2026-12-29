@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -13,7 +14,7 @@ extern char **environ;
 static const char *const BUILTIN_NAMES[] = {
     "cd", "pwd", "echo", "export", "unset", "env",
     "alias", "unalias", "type", "history", "source", ".",
-    "reread", "clear", "help", "exit", "jobs",
+    "reread", "~~", "exec", "clear", "help", "exit", "jobs",
     NULL
 };
 
@@ -324,6 +325,57 @@ static int builtin_reread(void) {
     return painless_reload_config();
 }
 
+static int builtin_self(const Command *cmd) {
+    if (cmd->argc >= 2 && strcmp(cmd->argv[1], "reread") == 0) {
+        return painless_reload_config();
+    }
+    const char *bin = g_shell.self_path ? g_shell.self_path : "painless";
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("~~: fork");
+        return 1;
+    }
+    if (pid == 0) {
+        char **nargv = painless_xmalloc((cmd->argc + 1) * sizeof(char *));
+        nargv[0] = (char *)bin;
+        for (size_t i = 1; i < cmd->argc; i++) {
+            nargv[i] = cmd->argv[i];
+        }
+        nargv[cmd->argc] = NULL;
+        execv(bin, nargv);
+        execvp(bin, nargv);
+        fprintf(stderr, "~~: %s: %s\n", bin, strerror(errno));
+        _exit(127);
+    }
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0) {
+        if (errno == EINTR) continue;
+        return 1;
+    }
+    if (WIFEXITED(wstatus)) return WEXITSTATUS(wstatus);
+    if (WIFSIGNALED(wstatus)) return 128 + WTERMSIG(wstatus);
+    return 1;
+}
+
+static int builtin_exec_psl(const Command *cmd) {
+    if (cmd->argc < 2) {
+        fprintf(stderr, "exec: usage: exec [-sh] <script.ps>\n");
+        return 1;
+    }
+    if (strcmp(cmd->argv[1], "-v") == 0 || strcmp(cmd->argv[1], "--version") == 0) {
+        printf("psl (painless) %s\n", PAINLESS_VERSION);
+        return 0;
+    }
+    if (strcmp(cmd->argv[1], "-sh") == 0) {
+        if (cmd->argc < 3) {
+            fprintf(stderr, "exec: missing script file after -sh\n");
+            return 1;
+        }
+        return psl_transpile_to_sh_file(cmd->argv[2]);
+    }
+    return psl_eval_file(cmd->argv[1]);
+}
+
 static int builtin_jobs(void) {
     painless_reap_jobs(false);
     for (size_t i = 0; i < g_shell.job_count; i++) {
@@ -336,7 +388,7 @@ static int builtin_jobs(void) {
 }
 
 static int builtin_clear(void) {
-    fputs("\033[2J\033[H", stdout);
+    fputs("\033[H\033[2J\033[3J", stdout);
     fflush(stdout);
     return 0;
 }
@@ -356,6 +408,8 @@ static int builtin_help(void) {
     printf("  history           Show command history\n");
     printf("  jobs              List background jobs\n");
     printf("  source / . FILE   Execute a PSL script file\n");
+    printf("  exec [-sh] FILE   Run or transpile a PSL script (psl alias)\n");
+    printf("  ~~ [ARGS...]      Invoke this painless binary (e.g. ~~ -v, ~~ reread)\n");
     printf("  reread            Reload $USER_HOME/.painfile.ps\n");
     printf("  clear             Clear the terminal\n");
     printf("  help              Show this help\n");
@@ -400,6 +454,8 @@ int painless_run_builtin(const Command *cmd) {
     if (strcmp(name, "jobs") == 0)    return builtin_jobs();
     if (strcmp(name, "source") == 0 || strcmp(name, ".") == 0) return builtin_source(cmd);
     if (strcmp(name, "reread") == 0)  return builtin_reread();
+    if (strcmp(name, "~~") == 0)      return builtin_self(cmd);
+    if (strcmp(name, "exec") == 0)    return builtin_exec_psl(cmd);
     if (strcmp(name, "clear") == 0)   return builtin_clear();
     if (strcmp(name, "help") == 0)    return builtin_help();
     if (strcmp(name, "exit") == 0)    return builtin_exit(cmd);

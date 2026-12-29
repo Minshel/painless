@@ -102,6 +102,7 @@ typedef struct {
     size_t  job_count;
     size_t  job_cap;
     int     next_job_id;
+    char   *self_path;
 } ShellState;
 
 extern ShellState g_shell;

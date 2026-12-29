@@ -1,5 +1,5 @@
 CC=		clang
-CFLAGS=		-std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Wpedantic
+CFLAGS=		-std=c11 -D_XOPEN_SOURCE=700 -O2 -Wall -Wextra -Wpedantic
 LDFLAGS?=
 
 BUILD_DIR=	build
