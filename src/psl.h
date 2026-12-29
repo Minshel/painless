@@ -243,6 +243,7 @@ bool psl_has_alias_func(const char *name);
 int  psl_call_alias_func(const char *name, char *const *argv, size_t argc);
 void psl_list_alias_funcs(void);
 char *psl_eval_prefix(void);
+bool psl_colorfuncs_enabled(void);
 
 /* Config path helper */
 char *painless_config_path(void);

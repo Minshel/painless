@@ -1,5 +1,6 @@
 #include "painless.h"
 #include "psl.h"
+#include "colorfuncs.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -157,13 +158,47 @@ static int builtin_cd(const Command *cmd) {
     return 0;
 }
 
+static void print_colored_env_entry(const char *prefix, const char *entry) {
+    const char *eq = strchr(entry, '=');
+    if (prefix) {
+        printf("\033[1;35m%s\033[0m ", prefix);
+    }
+    if (eq) {
+        printf("\033[1;36m%.*s\033[0m\033[90m=\033[0m\033[32m%s\033[0m\n",
+               (int)(eq - entry), entry, eq + 1);
+    } else {
+        printf("\033[1;36m%s\033[0m\n", entry);
+    }
+}
+
 static int builtin_pwd(void) {
     char buf[PATH_MAX];
     if (getcwd(buf, sizeof(buf)) == NULL) {
         perror("pwd");
         return 1;
     }
-    printf("%s\n", buf);
+    if (colorfuncs_active()) {
+        const char *last_slash = strrchr(buf, '/');
+        if (last_slash && last_slash[1] != '\0') {
+            for (const char *p = buf; p <= last_slash; p++) {
+                if (*p == '/') {
+                    fputs("\033[90m/\033[0m", stdout);
+                } else {
+                    fputs("\033[34m", stdout);
+                    while (p < last_slash && *p != '/') {
+                        putchar(*p++);
+                    }
+                    fputs("\033[0m", stdout);
+                    p--;
+                }
+            }
+            printf("\033[1;36m%s\033[0m\n", last_slash + 1);
+        } else {
+            printf("\033[1;36m%s\033[0m\n", buf);
+        }
+    } else {
+        printf("%s\n", buf);
+    }
     return 0;
 }
 
@@ -189,8 +224,13 @@ static int builtin_echo(const Command *cmd) {
 
 static int builtin_export(const Command *cmd) {
     if (cmd->argc < 2) {
+        bool colored = colorfuncs_active();
         for (char **e = environ; e && *e; e++) {
-            printf("export %s\n", *e);
+            if (colored) {
+                print_colored_env_entry("export", *e);
+            } else {
+                printf("export %s\n", *e);
+            }
         }
         return 0;
     }
@@ -227,16 +267,27 @@ static int builtin_unset(const Command *cmd) {
 }
 
 static int builtin_env(void) {
+    bool colored = colorfuncs_active();
     for (char **e = environ; e && *e; e++) {
-        puts(*e);
+        if (colored) {
+            print_colored_env_entry(NULL, *e);
+        } else {
+            puts(*e);
+        }
     }
     return 0;
 }
 
 static int builtin_alias(const Command *cmd) {
+    bool colored = colorfuncs_active();
     if (cmd->argc < 2) {
         for (size_t i = 0; i < g_shell.alias_count; i++) {
-            printf("alias %s='%s'\n", g_shell.aliases[i].name, g_shell.aliases[i].value);
+            if (colored) {
+                printf("\033[1;35malias\033[0m \033[1;33m%s\033[0m\033[90m=\033[0m\033[32m'%s'\033[0m\n",
+                       g_shell.aliases[i].name, g_shell.aliases[i].value);
+            } else {
+                printf("alias %s='%s'\n", g_shell.aliases[i].name, g_shell.aliases[i].value);
+            }
         }
         psl_list_alias_funcs();
         return 0;
@@ -252,7 +303,12 @@ static int builtin_alias(const Command *cmd) {
         } else {
             const char *val = painless_alias_get(arg);
             if (val) {
-                printf("alias %s='%s'\n", arg, val);
+                if (colored) {
+                    printf("\033[1;35malias\033[0m \033[1;33m%s\033[0m\033[90m=\033[0m\033[32m'%s'\033[0m\n",
+                           arg, val);
+                } else {
+                    printf("alias %s='%s'\n", arg, val);
+                }
             } else {
                 fprintf(stderr, "alias: %s: not found\n", arg);
                 status = 1;
@@ -282,20 +338,37 @@ static int builtin_type(const Command *cmd) {
         fprintf(stderr, "type: usage: type name [...]\n");
         return 1;
     }
+    bool colored = colorfuncs_active();
     int status = 0;
     for (size_t i = 1; i < cmd->argc; i++) {
         const char *name = cmd->argv[i];
         const char *al = painless_alias_get(name);
         if (al) {
-            printf("%s is aliased to `%s'\n", name, al);
+            if (colored) {
+                printf("\033[1;37m%s\033[0m is aliased to \033[32m`%s'\033[0m\n", name, al);
+            } else {
+                printf("%s is aliased to `%s'\n", name, al);
+            }
         } else if (psl_has_alias_func(name)) {
-            printf("%s is a PSL @alias function\n", name);
+            if (colored) {
+                printf("\033[1;37m%s\033[0m is a \033[1;36mPSL @alias function\033[0m\n", name);
+            } else {
+                printf("%s is a PSL @alias function\n", name);
+            }
         } else if (painless_is_builtin(name)) {
-            printf("%s is a painless builtin\n", name);
+            if (colored) {
+                printf("\033[1;37m%s\033[0m is a \033[1;35mpainless builtin\033[0m\n", name);
+            } else {
+                printf("%s is a painless builtin\n", name);
+            }
         } else {
             char *path = find_in_path(name);
             if (path) {
-                printf("%s is %s\n", name, path);
+                if (colored) {
+                    printf("\033[1;37m%s\033[0m is \033[36m%s\033[0m\n", name, path);
+                } else {
+                    printf("%s is %s\n", name, path);
+                }
                 free(path);
             } else {
                 fprintf(stderr, "type: %s: not found\n", name);
@@ -307,8 +380,20 @@ static int builtin_type(const Command *cmd) {
 }
 
 static int builtin_history(void) {
+    bool colored = colorfuncs_active();
     for (size_t i = 0; i < g_shell.history_count; i++) {
-        printf("%4zu  %s\n", i + 1, g_shell.history[i]);
+        if (colored) {
+            const char *line = g_shell.history[i];
+            const char *sp = strchr(line, ' ');
+            if (sp) {
+                printf("\033[90m%4zu\033[0m  \033[1;32m%.*s\033[0m%s\n",
+                       i + 1, (int)(sp - line), line, sp);
+            } else {
+                printf("\033[90m%4zu\033[0m  \033[1;32m%s\033[0m\n", i + 1, line);
+            }
+        } else {
+            printf("%4zu  %s\n", i + 1, g_shell.history[i]);
+        }
     }
     return 0;
 }
@@ -378,11 +463,19 @@ static int builtin_exec_psl(const Command *cmd) {
 
 static int builtin_jobs(void) {
     painless_reap_jobs(false);
+    bool colored = colorfuncs_active();
     for (size_t i = 0; i < g_shell.job_count; i++) {
-        printf("[%d]  running  (pid %ld)  %s\n",
-               g_shell.jobs[i].id,
-               (long)g_shell.jobs[i].pid,
-               g_shell.jobs[i].cmd ? g_shell.jobs[i].cmd : "");
+        if (colored) {
+            printf("\033[1;33m[%d]\033[0m  \033[1;32mrunning\033[0m  \033[90m(pid %ld)\033[0m  %s\n",
+                   g_shell.jobs[i].id,
+                   (long)g_shell.jobs[i].pid,
+                   g_shell.jobs[i].cmd ? g_shell.jobs[i].cmd : "");
+        } else {
+            printf("[%d]  running  (pid %ld)  %s\n",
+                   g_shell.jobs[i].id,
+                   (long)g_shell.jobs[i].pid,
+                   g_shell.jobs[i].cmd ? g_shell.jobs[i].cmd : "");
+        }
     }
     return 0;
 }
@@ -394,6 +487,32 @@ static int builtin_clear(void) {
 }
 
 static int builtin_help(void) {
+    if (colorfuncs_active()) {
+        printf("\033[1;36mpainless %s\033[0m - a lightweight Linux shell written in C\n\n", PAINLESS_VERSION);
+        printf("\033[1;33mBuiltins:\033[0m\n");
+        printf("  \033[1;32mcd [dir|-]\033[0m        Change directory\n");
+        printf("  \033[1;32mpwd\033[0m               Print working directory\n");
+        printf("  \033[1;32mecho [-n] ...\033[0m     Print arguments\n");
+        printf("  \033[1;32mexport [K[=V]]\033[0m    Set or list environment variables\n");
+        printf("  \033[1;32munset K ...\033[0m       Unset environment variables\n");
+        printf("  \033[1;32menv\033[0m               Print environment\n");
+        printf("  \033[1;32malias [K[=V]]\033[0m     Define or list aliases\n");
+        printf("  \033[1;32munalias K ...\033[0m     Remove aliases\n");
+        printf("  \033[1;32mtype NAME ...\033[0m     Describe how a command is resolved\n");
+        printf("  \033[1;32mhistory\033[0m           Show command history\n");
+        printf("  \033[1;32mjobs\033[0m              List background jobs\n");
+        printf("  \033[1;32msource / . FILE\033[0m   Execute a PSL script file\n");
+        printf("  \033[1;32mexec [-sh] FILE\033[0m   Run or transpile a PSL script (psl alias)\n");
+        printf("  \033[1;32m~~ [ARGS...]\033[0m      Invoke this painless binary (e.g. ~~ -v, ~~ reread)\n");
+        printf("  \033[1;32mreread\033[0m            Reload $USER_HOME/.painfile.ps\n");
+        printf("  \033[1;32mclear\033[0m             Clear the terminal\n");
+        printf("  \033[1;32mhelp\033[0m              Show this help\n");
+        printf("  \033[1;32mexit [CODE]\033[0m       Exit painless\n\n");
+        printf("\033[1;33mOperators:\033[0m  |   <   >   >>   2>   2>>   ;   &&   ||   &\n");
+        printf("\033[1;33mExpansion:\033[0m  $VAR  ${VAR}  $?  $$  ~  '...'  \"...\"  \\x\n");
+        printf("\033[1;33mShortcuts:\033[0m  Arrows, Home/End, Ctrl-A/E/K/U/W/L/C/D, Tab\n");
+        return 0;
+    }
     printf("painless %s - a lightweight Linux shell written in C\n\n", PAINLESS_VERSION);
     printf("Builtins:\n");
     printf("  cd [dir|-]        Change directory\n");

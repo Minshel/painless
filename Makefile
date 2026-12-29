@@ -10,6 +10,8 @@ COMMON_OBJS=	$(BUILD_DIR)/lexer.o \
 		$(BUILD_DIR)/parser.o \
 		$(BUILD_DIR)/exec.o \
 		$(BUILD_DIR)/builtins.o \
+		$(BUILD_DIR)/syntax.o \
+		$(BUILD_DIR)/colorfuncs.o \
 		$(BUILD_DIR)/psl_lexer.o \
 		$(BUILD_DIR)/psl_parser.o \
 		$(BUILD_DIR)/psl_eval.o \
@@ -50,13 +52,21 @@ $(BUILD_DIR)/parser.o: src/parser.c src/painless.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ src/parser.c
 
-$(BUILD_DIR)/exec.o: src/exec.c src/painless.h src/psl.h
+$(BUILD_DIR)/exec.o: src/exec.c src/painless.h src/psl.h src/colorfuncs.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ src/exec.c
 
-$(BUILD_DIR)/builtins.o: src/builtins.c src/painless.h src/psl.h
+$(BUILD_DIR)/builtins.o: src/builtins.c src/painless.h src/psl.h src/colorfuncs.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ src/builtins.c
+
+$(BUILD_DIR)/syntax.o: src/syntax.c src/syntax.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c -o $@ src/syntax.c
+
+$(BUILD_DIR)/colorfuncs.o: src/colorfuncs.c src/colorfuncs.h src/painless.h src/psl.h src/syntax.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c -o $@ src/colorfuncs.c
 
 $(BUILD_DIR)/psl_lexer.o: src/psl_lexer.c src/psl.h src/painless.h
 	@mkdir -p $(BUILD_DIR)
@@ -66,7 +76,7 @@ $(BUILD_DIR)/psl_parser.o: src/psl_parser.c src/psl.h src/painless.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ src/psl_parser.c
 
-$(BUILD_DIR)/psl_eval.o: src/psl_eval.c src/psl.h src/painless.h
+$(BUILD_DIR)/psl_eval.o: src/psl_eval.c src/psl.h src/painless.h src/colorfuncs.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ src/psl_eval.c
 

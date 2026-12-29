@@ -1,5 +1,6 @@
 #include "psl.h"
 #include "painless.h"
+#include "colorfuncs.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -905,11 +906,31 @@ int psl_call_alias_func(const char *name, char *const *argv, size_t argc) {
 }
 
 void psl_list_alias_funcs(void) {
+    bool colored = colorfuncs_active();
     for (size_t i = 0; i < g_psl.func_count; i++) {
         if (g_psl.funcs[i].is_alias) {
-            printf("@alias function %s()\n", g_psl.funcs[i].decl->u.func.name);
+            if (colored) {
+                printf("\033[1;36m@alias\033[0m \033[1;35mfunction\033[0m \033[1;34m%s\033[0m()\n",
+                       g_psl.funcs[i].decl->u.func.name);
+            } else {
+                printf("@alias function %s()\n", g_psl.funcs[i].decl->u.func.name);
+            }
         }
     }
+}
+
+bool psl_colorfuncs_enabled(void) {
+    PslVar *v = find_var("colorfuncs");
+    if (!v) {
+        return false;
+    }
+    if (v->val.kind == VAL_INT) {
+        return v->val.int_val != 0;
+    }
+    if (v->val.kind == VAL_BOOL) {
+        return v->val.bool_val;
+    }
+    return false;
 }
 
 char *psl_eval_prefix(void) {

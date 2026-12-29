@@ -1,5 +1,6 @@
 #include "painless.h"
 #include "psl.h"
+#include "colorfuncs.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -324,18 +325,33 @@ int painless_exec_pipeline(const Pipeline *pl, const char *raw_hint) {
                 _exit(rc);
             }
 
+            char *const *run_argv = cmd->argv;
+            size_t run_argc = cmd->argc;
+
             const char *al = painless_alias_get(cmd->argv[0]);
             if (al) {
                 char **new_argv = build_alias_argv(cmd, al);
                 if (new_argv) {
-                    execvp(new_argv[0], new_argv);
-                    fprintf(stderr, "painless: %s: %s\n", new_argv[0], strerror(errno));
-                    _exit(errno == ENOENT ? 127 : 126);
+                    size_t new_argc = 0;
+                    while (new_argv[new_argc] != NULL) {
+                        new_argc++;
+                    }
+                    run_argv = new_argv;
+                    run_argc = new_argc;
                 }
             }
 
-            execvp(cmd->argv[0], cmd->argv);
-            fprintf(stderr, "painless: %s: %s\n", cmd->argv[0], strerror(errno));
+            if (colorfuncs_active()) {
+                int cstatus = 0;
+                if (colorfuncs_try_exec(run_argv, run_argc, &cstatus)) {
+                    fflush(stdout);
+                    fflush(stderr);
+                    _exit(cstatus);
+                }
+            }
+
+            execvp(run_argv[0], run_argv);
+            fprintf(stderr, "painless: %s: %s\n", run_argv[0], strerror(errno));
             _exit(errno == ENOENT ? 127 : 126);
         }
 

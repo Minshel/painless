@@ -24,6 +24,10 @@ A lightweight, zero-dependency Linux shell written in C11.
 - Builtins
   - `cd [dir|-]`, `pwd`, `echo [-n]`, `export`, `unset`, `env`
   - `alias`, `unalias`, `type`, `history`, `source` / `.`, `clear`, `help`, `exit`
+- Optional Colored Commands (`colorfuncs`)
+  - Disabled by default; enable in `~/.painfile.ps` with `const var colorfuncs int = 1`
+  - Syntax highlighting in `cat`, `head`, `tail`, and `nl` for 25+ languages (C, C++, PSL, Python, Rust, Go, JS/TS, Java/Kotlin/C#, Zig, Lua, Ruby, PHP, Shell, SQL, HTML/XML, CSS, JSON, YAML, TOML/INI, Markdown, Makefile, Diff, Dockerfile, Assembly, Perl, Swift, Haskell, Nix, Logs)
+  - Colored output for `ls`, `dir`, `vdir`, `grep`, `egrep`, `fgrep`, `diff`, `ip`, `dmesg`, `tree`, `jq`, `ps`, `df`, `du`, `free`, `stat`, `id`, `uname`, `wc`, `find`, `ping`, `ss`, `netstat`, `mount`, `lsblk`, `findmnt`, `lscpu`, `printenv`, `uptime`, `w`, `who`, `date`, `cal`, and shell builtins (`pwd`, `env`, `export`, `alias`, `type`, `history`, `jobs`, `help`)
 
 ## Build
 

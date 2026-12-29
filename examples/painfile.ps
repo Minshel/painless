@@ -4,6 +4,10 @@
 
 const var shell_name u8[] = "painless"
 
+// Enable colored output for standard commands (ls, cat with syntax highlighting, etc.)
+// Disabled by default (0); set to 1 to enable
+// const var colorfuncs int = 1
+
 env_var EDITOR = "vi"
 env_var PATH = "{1}:/usr/local/bin".{env("PATH")}
 

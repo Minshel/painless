@@ -338,12 +338,129 @@ do_uninstall() {
     esac
 }
 
+do_update() {
+    detect_os
+
+    printf "%s[1/3]%s Checking system & dependencies\n" "$C_BOLD" "$C_RESET"
+    ok "Detected ${C_RED}${OS_NAME}${C_RESET}"
+
+    need_deps=0
+    if resolve_make_cmd; then
+        ok "Found ${MAKE_CMD}"
+    else
+        warn "Missing bmake"
+        need_deps=1
+    fi
+
+    if command -v clang >/dev/null 2>&1; then
+        ok "Found clang"
+    else
+        warn "Missing clang"
+        need_deps=1
+    fi
+
+    if [ "$need_deps" -eq 1 ]; then
+        install_deps
+        if ! resolve_make_cmd || ! command -v clang >/dev/null 2>&1; then
+            err "Dependencies still missing after installation."
+            exit 1
+        fi
+    fi
+
+    old_ver="not installed"
+    if [ -x /usr/bin/painless ]; then
+        old_ver="$(/usr/bin/painless --version 2>/dev/null || printf 'unknown')"
+    fi
+    ok "Current /usr/bin version: ${C_DIM}${old_ver}${C_RESET}"
+    printf "\n"
+
+    printf "%s[2/3]%s Building & verifying new binaries\n" "$C_BOLD" "$C_RESET"
+    if [ -d .git ] && command -v git >/dev/null 2>&1; then
+        printf "  %s?%s Pull latest changes from git before building? [yes/no]: " "$C_RED" "$C_RESET"
+        IFS= read -r do_pull || do_pull="no"
+        case "$do_pull" in
+            y|Y|yes|YES|Yes)
+                run_step "Pulling latest git changes (ff-only)" git pull --ff-only
+                ;;
+        esac
+    fi
+
+    if ! run_step "Cleaning previous build" "$MAKE_CMD" clean; then
+        err "Update aborted. Existing /usr/bin binaries were not modified."
+        exit 1
+    fi
+    if ! run_step "Compiling painless & psl" "$MAKE_CMD"; then
+        err "Build failed. Existing /usr/bin binaries were not modified."
+        exit 1
+    fi
+
+    if [ ! -x ./painless ] || [ ! -x ./psl ]; then
+        err "Build completed but binaries are missing. Existing /usr/bin binaries were not modified."
+        exit 1
+    fi
+
+    if ! run_step "Smoke-testing new painless binary" ./painless -c "echo ok"; then
+        err "New painless binary failed smoke test. Existing /usr/bin binaries were not modified."
+        exit 1
+    fi
+    if ! run_step "Smoke-testing new psl binary" ./psl --version; then
+        err "New psl binary failed smoke test. Existing /usr/bin binaries were not modified."
+        exit 1
+    fi
+
+    new_ver="$(./painless --version 2>/dev/null || printf 'painless')"
+    ok "Verified ${C_RED}${new_ver}${C_RESET} and ${C_RED}psl${C_RESET}"
+    printf "\n"
+
+    printf "%s[3/3]%s Atomic update\n" "$C_BOLD" "$C_RESET"
+    priv="$(get_priv_cmd)"
+    if [ "$priv" = "MISSING" ]; then
+        err "Not root and neither sudo nor doas is available. Run as root to update /usr/bin."
+        exit 1
+    fi
+    if [ -n "$priv" ]; then
+        printf "  %s→%s Requesting administrator privileges...\n" "$C_DIM" "$C_RESET"
+        if [ "$priv" = "sudo" ]; then
+            sudo -v
+        fi
+    fi
+
+    stage_painless="/usr/bin/.painless.new.$$"
+    stage_psl="/usr/bin/.psl.new.$$"
+
+    if ! run_step "Staging painless binary" $priv install -Dm755 ./painless "$stage_painless"; then
+        $priv rm -f "$stage_painless" "$stage_psl" 2>/dev/null || true
+        err "Update aborted. Existing /usr/bin binaries were not modified."
+        exit 1
+    fi
+    if ! run_step "Staging psl binary" $priv install -Dm755 ./psl "$stage_psl"; then
+        $priv rm -f "$stage_painless" "$stage_psl" 2>/dev/null || true
+        err "Update aborted. Existing /usr/bin binaries were not modified."
+        exit 1
+    fi
+
+    if ! run_step "Replacing /usr/bin/painless atomically" $priv mv -f "$stage_painless" /usr/bin/painless; then
+        $priv rm -f "$stage_painless" "$stage_psl" 2>/dev/null || true
+        err "Failed to replace /usr/bin/painless."
+        exit 1
+    fi
+    if ! run_step "Replacing /usr/bin/psl atomically" $priv mv -f "$stage_psl" /usr/bin/psl; then
+        $priv rm -f "$stage_psl" 2>/dev/null || true
+        err "Failed to replace /usr/bin/psl."
+        exit 1
+    fi
+
+    printf "\n  %sDone!%s Updated safely (${C_DIM}%s${C_RESET} → ${C_RED}%s${C_RESET}).\n" "$C_RED" "$C_RESET" "$old_ver" "$new_ver"
+    printf "  %sNote:%s Restart running shells or run %sexec%s / %sreread%s to use the updated binary.\n\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+}
+
 banner
 
 printf "  %sWhat would you like to do?%s\n" "$C_BOLD" "$C_RESET"
 printf "    %s1)%s Install painless + psl\n" "$C_RED" "$C_RESET"
-printf "    %s2)%s Delete  painless + psl\n\n" "$C_RED" "$C_RESET"
-printf "  %s?%s Choice [1/2]: " "$C_RED" "$C_RESET"
+printf "    %s2)%s Delete  painless + psl\n" "$C_RED" "$C_RESET"
+printf "    %s3)%s Update  painless + psl\n\n" "$C_RED" "$C_RESET"
+printf "  %s?%s Choice [1/2/3]: " "$C_RED" "$C_RESET"
 IFS= read -r choice || choice=""
 printf "\n"
 
@@ -354,8 +471,11 @@ case "$choice" in
     2|d|D|delete|DELETE|uninstall|UNINSTALL|rm|remove)
         do_uninstall
         ;;
+    3|u|U|update|UPDATE)
+        do_update
+        ;;
     *)
-        err "Invalid choice: '${choice}'. Please enter 1 (install) or 2 (delete)."
+        err "Invalid choice: '${choice}'. Please enter 1 (install), 2 (delete), or 3 (update)."
         exit 1
         ;;
 esac

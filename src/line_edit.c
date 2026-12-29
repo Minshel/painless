@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
@@ -368,10 +369,49 @@ typedef struct {
     size_t    word_len;
 } CompMenu;
 
-/* Multi-line + ghost-suggestion + interactive-menu redraw */
+/* Query terminal width in columns (falls back to 80 if unknown). */
+static size_t terminal_cols(void) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+        return (size_t)ws.ws_col;
+    }
+    return 80;
+}
+
+/*
+ * Advance (row, col) by the display width of UTF-8 text s[0..len),
+ * accounting for explicit '\n' newlines and soft-wrapping at `term_cols`.
+ */
+static void advance_cursor_pos(const char *s, size_t len, size_t term_cols,
+                               size_t *row, size_t *col) {
+    size_t i = 0;
+    while (i < len) {
+        if (s[i] == '\n') {
+            (*row)++;
+            *col = 0;
+            i++;
+            continue;
+        }
+        size_t next = utf8_next(s, len, i);
+        size_t w = utf8_display_width(s + i, next - i);
+        if (term_cols > 0 && *col + w > term_cols && *col > 0) {
+            (*row)++;
+            *col = 0;
+        }
+        *col += w;
+        if (term_cols > 0 && *col >= term_cols) {
+            (*row)++;
+            *col -= term_cols;
+        }
+        i = next;
+    }
+}
+
+/* Multi-line + soft-wrap + ghost-suggestion + interactive-menu redraw */
 static void refresh_line(const char *prompt, const char *buf, size_t len, size_t pos,
-                         size_t *prev_cursor_row, const CompMenu *menu) {
+                         size_t *prev_cursor_row, const CompMenu *menu, bool show_ghost) {
     char move[64];
+    size_t cols = terminal_cols();
 
     if (*prev_cursor_row > 0) {
         int m = snprintf(move, sizeof(move), "\033[%zuA", *prev_cursor_row);
@@ -383,7 +423,6 @@ static void refresh_line(const char *prompt, const char *buf, size_t len, size_t
 
     /* Write buffer, rendering '\n' as "\r\n" */
     size_t start = 0;
-    size_t total_rows = 0;
     for (size_t i = 0; i < len; i++) {
         if (buf[i] == '\n') {
             if (i > start) {
@@ -391,16 +430,16 @@ static void refresh_line(const char *prompt, const char *buf, size_t len, size_t
             }
             write_str("\r\n", 2);
             start = i + 1;
-            total_rows++;
         }
     }
     if (len > start) {
         write_str(buf + start, len - start);
     }
 
-    /* Render semi-transparent history suggestion when cursor is at end & menu closed */
-    if (!menu || !menu->active) {
-        const char *ghost = find_suggestion(buf, len, pos);
+    /* Render semi-transparent history suggestion when enabled & menu closed */
+    const char *ghost = NULL;
+    if (show_ghost && (!menu || !menu->active)) {
+        ghost = find_suggestion(buf, len, pos);
         if (ghost && *ghost) {
             write_str("\033[90m", 5);
             write_str(ghost, strlen(ghost));
@@ -408,18 +447,29 @@ static void refresh_line(const char *prompt, const char *buf, size_t len, size_t
         }
     }
 
-    /* Compute cursor row & col in buffer */
+    /* Compute prompt, cursor, and end-of-content positions with soft-wrapping */
+    size_t prompt_w = visible_prompt_len(prompt);
     size_t cur_row = 0;
-    size_t line_start = 0;
-    for (size_t i = 0; i < pos; i++) {
-        if (buf[i] == '\n') {
-            cur_row++;
-            line_start = i + 1;
-        }
+    size_t cur_col = (cols > 0) ? (prompt_w % cols) : prompt_w;
+    if (cols > 0) {
+        cur_row = prompt_w / cols;
     }
-    size_t cur_col = (cur_row == 0)
-                         ? visible_prompt_len(prompt) + utf8_display_width(buf, pos)
-                         : utf8_display_width(buf + line_start, pos - line_start);
+    advance_cursor_pos(buf, pos, cols, &cur_row, &cur_col);
+
+    size_t total_rows = cur_row;
+    size_t end_col = cur_col;
+    if (pos < len) {
+        advance_cursor_pos(buf + pos, len - pos, cols, &total_rows, &end_col);
+    }
+    if (ghost && *ghost) {
+        advance_cursor_pos(ghost, strlen(ghost), cols, &total_rows, &end_col);
+    }
+    /* Avoid phantom row if output ended at exact right margin with no extra char */
+    if (end_col == 0 && total_rows > cur_row &&
+        !(len > 0 && buf[len - 1] == '\n' && (!ghost || !*ghost))) {
+        /* If a character wrapped exactly to the margin, keep row in sync with tty cursor */
+        total_rows--;
+    }
 
     /* Render interactive completion TUI menu below the input lines */
     size_t menu_rows = 0;
@@ -708,7 +758,7 @@ char *painless_readline(const char *prompt) {
                     read_csi_seq(seq, sizeof(seq));
                     if (strcmp(seq, "201~") == 0) {
                         in_paste = false;
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     }
                 }
                 continue;
@@ -728,22 +778,12 @@ char *painless_readline(const char *prompt) {
         if (c == '\r' || c == '\n') {
             if (menu.active) {
                 menu_apply_selection(&menu, &buf, &cap, &len, &pos);
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                 continue;
             }
-            /* Clear any trailing ghost suggestion and move to last line */
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row, NULL);
-            size_t total_rows = 0;
-            for (size_t i = 0; i < len; i++) {
-                if (buf[i] == '\n') total_rows++;
-            }
-            if (prev_cursor_row < total_rows) {
-                char move[32];
-                int m = snprintf(move, sizeof(move), "\033[%zuB", total_rows - prev_cursor_row);
-                if (m > 0) write_str(move, (size_t)m);
-            }
-            /* Erase ghost text past end of line if cursor is on last line */
-            write_str("\033[K\r\n", 5);
+            /* Clear any trailing ghost suggestion and move cursor to end of buffer */
+            refresh_line(prompt, buf, len, len, &prev_cursor_row, NULL, false);
+            write_str("\r\n", 2);
             menu_close(&menu);
             free(saved_draft);
             disable_raw_mode();
@@ -753,7 +793,7 @@ char *painless_readline(const char *prompt) {
         if (c == 3) { /* Ctrl-C */
             if (menu.active) {
                 menu_close(&menu);
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                 continue;
             }
             write_str("^C\r\n", 4);
@@ -765,7 +805,7 @@ char *painless_readline(const char *prompt) {
             prev_cursor_row = 0;
             buf[0] = '\0';
             g_shell.last_status = 130;
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             continue;
         }
 
@@ -782,7 +822,7 @@ char *painless_readline(const char *prompt) {
                 size_t next = utf8_next(buf, len, pos);
                 memmove(buf + pos, buf + next, len - next + 1);
                 len -= (next - pos);
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             }
             continue;
         }
@@ -790,7 +830,7 @@ char *painless_readline(const char *prompt) {
         if (c == '\t') { /* Tab: open interactive completion TUI or cycle forward */
             if (menu.active) {
                 menu.selected = (menu.selected + 1) % menu.matches.count;
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                 continue;
             }
             MatchList ml = {NULL, 0, 0};
@@ -806,14 +846,14 @@ char *painless_readline(const char *prompt) {
                     }
                 }
                 ml_free(&ml);
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             } else if (ml.count > 1) {
                 menu.active = true;
                 menu.matches = ml;
                 menu.selected = 0;
                 menu.word_start = wstart;
                 menu.word_len = wlen;
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             } else {
                 ml_free(&ml);
             }
@@ -827,7 +867,7 @@ char *painless_readline(const char *prompt) {
                 memmove(buf + prev, buf + pos, len - pos + 1);
                 len -= (pos - prev);
                 pos = prev;
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             }
             continue;
         }
@@ -835,14 +875,14 @@ char *painless_readline(const char *prompt) {
         if (c == 1) { /* Ctrl-A */
             menu_close(&menu);
             while (pos > 0 && buf[pos - 1] != '\n') pos--;
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             continue;
         }
 
         if (c == 5) { /* Ctrl-E */
             menu_close(&menu);
             while (pos < len && buf[pos] != '\n') pos++;
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             continue;
         }
 
@@ -853,7 +893,7 @@ char *painless_readline(const char *prompt) {
             if (end == pos && end < len) end++;
             memmove(buf + pos, buf + end, len - end + 1);
             len -= (end - pos);
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             continue;
         }
 
@@ -864,7 +904,7 @@ char *painless_readline(const char *prompt) {
             memmove(buf + start, buf + pos, len - pos + 1);
             len -= (pos - start);
             pos = start;
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             continue;
         }
 
@@ -879,7 +919,7 @@ char *painless_readline(const char *prompt) {
             }
             memmove(buf + pos, buf + old_pos, len - old_pos + 1);
             len -= (old_pos - pos);
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             continue;
         }
 
@@ -887,7 +927,7 @@ char *painless_readline(const char *prompt) {
             menu_close(&menu);
             write_str("\033[H\033[2J\033[3J", 11);
             prev_cursor_row = 0;
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
             continue;
         }
 
@@ -896,7 +936,7 @@ char *painless_readline(const char *prompt) {
             if (read(STDIN_FILENO, &first, 1) != 1) {
                 if (menu.active) {
                     menu_close(&menu);
-                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                 }
                 continue;
             }
@@ -906,7 +946,7 @@ char *painless_readline(const char *prompt) {
                 menu_close(&menu);
                 char nl = '\n';
                 buf_insert(&buf, &cap, &len, &pos, &nl, 1);
-                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                 continue;
             }
 
@@ -926,7 +966,7 @@ char *painless_readline(const char *prompt) {
                     const char *ghost = find_suggestion(buf, len, pos);
                     if (ghost && *ghost) {
                         buf_insert(&buf, &cap, &len, &pos, ghost, strlen(ghost));
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     }
                     continue;
                 }
@@ -936,7 +976,7 @@ char *painless_readline(const char *prompt) {
                         menu.selected = (menu.selected == 0)
                                             ? menu.matches.count - 1
                                             : menu.selected - 1;
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     }
                     continue;
                 }
@@ -945,7 +985,7 @@ char *painless_readline(const char *prompt) {
                     menu_close(&menu);
                     char nl = '\n';
                     buf_insert(&buf, &cap, &len, &pos, &nl, 1);
-                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     continue;
                 }
                 if (strcmp(seq, "3~") == 0) { /* Delete (UTF-8 aware) */
@@ -954,24 +994,24 @@ char *painless_readline(const char *prompt) {
                         size_t next = utf8_next(buf, len, pos);
                         memmove(buf + pos, buf + next, len - next + 1);
                         len -= (next - pos);
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     }
                 } else if (strcmp(seq, "1~") == 0 || strcmp(seq, "7~") == 0 ||
                            strcmp(seq, "H") == 0) { /* Home */
                     menu_close(&menu);
                     while (pos > 0 && buf[pos - 1] != '\n') pos--;
-                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                 } else if (strcmp(seq, "4~") == 0 || strcmp(seq, "8~") == 0 ||
                            strcmp(seq, "F") == 0) { /* End */
                     menu_close(&menu);
                     while (pos < len && buf[pos] != '\n') pos++;
-                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                    refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                 } else if (strcmp(seq, "A") == 0) { /* Up */
                     if (menu.active) {
                         menu.selected = (menu.selected == 0)
                                             ? menu.matches.count - 1
                                             : menu.selected - 1;
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     } else if (g_shell.history_count > 0 && hist_idx > 0) {
                         if (hist_idx == g_shell.history_count) {
                             free(saved_draft);
@@ -979,12 +1019,12 @@ char *painless_readline(const char *prompt) {
                         }
                         hist_idx--;
                         buf_replace(&buf, &cap, &len, &pos, g_shell.history[hist_idx]);
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     }
                 } else if (strcmp(seq, "B") == 0) { /* Down */
                     if (menu.active) {
                         menu.selected = (menu.selected + 1) % menu.matches.count;
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     } else if (hist_idx < g_shell.history_count) {
                         hist_idx++;
                         if (hist_idx == g_shell.history_count) {
@@ -992,21 +1032,21 @@ char *painless_readline(const char *prompt) {
                         } else {
                             buf_replace(&buf, &cap, &len, &pos, g_shell.history[hist_idx]);
                         }
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     }
                 } else if (strcmp(seq, "C") == 0) { /* Right */
                     if (menu.active) {
                         menu.selected = (menu.selected + 1) % menu.matches.count;
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     } else if (pos < len) {
                         pos = utf8_next(buf, len, pos);
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     } else {
                         /* Accept ghost suggestion with Right arrow at end of line */
                         const char *ghost = find_suggestion(buf, len, pos);
                         if (ghost && *ghost) {
                             buf_insert(&buf, &cap, &len, &pos, ghost, strlen(ghost));
-                            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                         }
                     }
                 } else if (strcmp(seq, "D") == 0) { /* Left */
@@ -1014,10 +1054,10 @@ char *painless_readline(const char *prompt) {
                         menu.selected = (menu.selected == 0)
                                             ? menu.matches.count - 1
                                             : menu.selected - 1;
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     } else if (pos > 0) {
                         pos = utf8_prev(buf, pos);
-                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+                        refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
                     }
                 }
             }
@@ -1038,7 +1078,7 @@ char *painless_readline(const char *prompt) {
                 ubuf[got++] = (char)cont;
             }
             buf_insert(&buf, &cap, &len, &pos, ubuf, got);
-            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu);
+            refresh_line(prompt, buf, len, pos, &prev_cursor_row, &menu, true);
         }
     }
 }
