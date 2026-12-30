@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-#define PAINLESS_VERSION "0.2.0"
+#define PAINLESS_VERSION "0.2.1"
 #define PAINLESS_MAX_HISTORY 512
 
 /* Token types produced by the lexer */

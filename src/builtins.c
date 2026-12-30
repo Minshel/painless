@@ -3,10 +3,12 @@
 #include "colorfuncs.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -15,7 +17,7 @@ extern char **environ;
 static const char *const BUILTIN_NAMES[] = {
     "cd", "pwd", "echo", "export", "unset", "env",
     "alias", "unalias", "type", "history", "source", ".",
-    "reread", "~~", "exec", "clear", "help", "exit", "jobs",
+    "deactivate", "reread", "~~", "exec", "clear", "help", "exit", "jobs",
     NULL
 };
 
@@ -398,12 +400,470 @@ static int builtin_history(void) {
     return 0;
 }
 
+static bool has_psl_extension(const char *path) {
+    if (!path) {
+        return false;
+    }
+    size_t len = strlen(path);
+    return len >= 3 && strcmp(path + len - 3, ".ps") == 0;
+}
+
+static void trim_ws_and_quotes(char *s) {
+    if (!s) {
+        return;
+    }
+    char *start = s;
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') {
+        start++;
+    }
+    size_t len = strlen(start);
+    while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t' ||
+                       start[len - 1] == '\r' || start[len - 1] == '\n')) {
+        start[--len] = '\0';
+    }
+    if (len >= 2 && ((start[0] == '"' && start[len - 1] == '"') ||
+                     (start[0] == '\'' && start[len - 1] == '\''))) {
+        start[len - 1] = '\0';
+        start++;
+        len -= 2;
+    }
+    if (start != s) {
+        memmove(s, start, len + 1);
+    }
+}
+
+static bool file_exists_path(const char *dir, const char *name) {
+    char buf[PATH_MAX];
+    int n = snprintf(buf, sizeof(buf), "%s/%s", dir, name);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) {
+        return false;
+    }
+    return access(buf, F_OK) == 0;
+}
+
+static bool script_mentions_virtual_env(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        return false;
+    }
+    char line[512];
+    bool found = false;
+    size_t seen = 0;
+    while (fgets(line, sizeof(line), fp) && seen < 120) {
+        seen++;
+        if (strstr(line, "VIRTUAL_ENV=") || strstr(line, "VIRTUAL_ENV_PROMPT=")) {
+            found = true;
+            break;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+static bool detect_venv_activate(const char *path, char *venv_dir, size_t venv_size,
+                                 char *bin_dir, size_t bin_size) {
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) {
+        return false;
+    }
+    struct stat st;
+    if (stat(resolved, &st) != 0 || S_ISDIR(st.st_mode)) {
+        return false;
+    }
+
+    char *slash = strrchr(resolved, '/');
+    if (!slash || slash == resolved) {
+        return false;
+    }
+    const char *base = slash + 1;
+    if (strcmp(base, "activate") != 0 && strcmp(base, "activate.sh") != 0) {
+        return false;
+    }
+
+    *slash = '\0';
+    char *parent_slash = strrchr(resolved, '/');
+    if (!parent_slash) {
+        return false;
+    }
+
+    char bin_buf[PATH_MAX];
+    snprintf(bin_buf, sizeof(bin_buf), "%s", resolved);
+
+    char venv_buf[PATH_MAX];
+    if (parent_slash == resolved) {
+        snprintf(venv_buf, sizeof(venv_buf), "/");
+    } else {
+        *parent_slash = '\0';
+        snprintf(venv_buf, sizeof(venv_buf), "%s", resolved);
+    }
+
+    bool looks_like_venv =
+        file_exists_path(venv_buf, "pyvenv.cfg") ||
+        file_exists_path(bin_buf, "python") ||
+        file_exists_path(bin_buf, "python3") ||
+        file_exists_path(bin_buf, "python.exe") ||
+        file_exists_path(bin_buf, "conda") ||
+        script_mentions_virtual_env(path);
+
+    if (!looks_like_venv) {
+        return false;
+    }
+
+    snprintf(venv_dir, venv_size, "%s", venv_buf);
+    snprintf(bin_dir, bin_size, "%s", bin_buf);
+    return true;
+}
+
+static void read_venv_prompt(const char *venv_dir, const char *activate_path,
+                             char *out, size_t out_size) {
+    out[0] = '\0';
+
+    /* Prefer prompt setting from pyvenv.cfg */
+    char cfg_path[PATH_MAX];
+    int n = snprintf(cfg_path, sizeof(cfg_path), "%s/pyvenv.cfg", venv_dir);
+    if (n > 0 && (size_t)n < sizeof(cfg_path)) {
+        FILE *fp = fopen(cfg_path, "r");
+        if (fp) {
+            char line[512];
+            while (fgets(line, sizeof(line), fp)) {
+                char *p = line;
+                while (*p == ' ' || *p == '\t') p++;
+                if (strncmp(p, "prompt", 6) == 0) {
+                    p += 6;
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (*p == '=') {
+                        p++;
+                        trim_ws_and_quotes(p);
+                        if (*p) {
+                            snprintf(out, out_size, "%s", p);
+                            fclose(fp);
+                            return;
+                        }
+                    }
+                }
+            }
+            fclose(fp);
+        }
+    }
+
+    /* Fall back to VIRTUAL_ENV_PROMPT assignment in the activate script */
+    FILE *fp = fopen(activate_path, "r");
+    if (fp) {
+        char line[512];
+        while (fgets(line, sizeof(line), fp)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "export ", 7) == 0) {
+                p += 7;
+                while (*p == ' ' || *p == '\t') p++;
+            }
+            if (strncmp(p, "VIRTUAL_ENV_PROMPT=", 19) == 0) {
+                p += 19;
+                trim_ws_and_quotes(p);
+                if (*p && !strchr(p, '$')) {
+                    snprintf(out, out_size, "%s", p);
+                    fclose(fp);
+                    return;
+                }
+            }
+        }
+        fclose(fp);
+    }
+
+    /* Final fallback: basename of venv directory */
+    const char *base = strrchr(venv_dir, '/');
+    if (base && base[1] != '\0') {
+        snprintf(out, out_size, "%s", base + 1);
+    } else {
+        snprintf(out, out_size, "%s", venv_dir);
+    }
+}
+
+static bool is_venv_active(void) {
+    return getenv("VIRTUAL_ENV") != NULL ||
+           getenv("_OLD_VIRTUAL_PATH") != NULL ||
+           getenv("_OLD_VIRTUAL_PYTHONHOME") != NULL ||
+           getenv("_OLD_VIRTUAL_PS1") != NULL ||
+           getenv("VIRTUAL_ENV_PROMPT") != NULL;
+}
+
+static int venv_deactivate(bool nondestructive) {
+    if (!is_venv_active()) {
+        if (nondestructive) {
+            return 0;
+        }
+        fprintf(stderr, "deactivate: no virtual environment is currently active\n");
+        return 1;
+    }
+
+    const char *old_path = getenv("_OLD_VIRTUAL_PATH");
+    if (old_path) {
+        setenv("PATH", old_path, 1);
+        unsetenv("_OLD_VIRTUAL_PATH");
+    }
+
+    const char *old_pyhome = getenv("_OLD_VIRTUAL_PYTHONHOME");
+    if (old_pyhome) {
+        setenv("PYTHONHOME", old_pyhome, 1);
+        unsetenv("_OLD_VIRTUAL_PYTHONHOME");
+    }
+
+    const char *old_ps1 = getenv("_OLD_VIRTUAL_PS1");
+    if (old_ps1) {
+        if (*old_ps1) {
+            setenv("PS1", old_ps1, 1);
+        } else {
+            unsetenv("PS1");
+        }
+        unsetenv("_OLD_VIRTUAL_PS1");
+    }
+
+    unsetenv("VIRTUAL_ENV");
+    unsetenv("VIRTUAL_ENV_PROMPT");
+    return 0;
+}
+
+static int venv_activate(const char *venv_dir, const char *bin_dir, const char *activate_path) {
+    venv_deactivate(true);
+
+    const char *old_path = getenv("PATH");
+    setenv("_OLD_VIRTUAL_PATH", old_path ? old_path : "", 1);
+
+    size_t new_path_len = strlen(bin_dir) + (old_path && *old_path ? strlen(old_path) + 2 : 1);
+    char *new_path = painless_xmalloc(new_path_len);
+    if (old_path && *old_path) {
+        snprintf(new_path, new_path_len, "%s:%s", bin_dir, old_path);
+    } else {
+        snprintf(new_path, new_path_len, "%s", bin_dir);
+    }
+    setenv("PATH", new_path, 1);
+    free(new_path);
+
+    setenv("VIRTUAL_ENV", venv_dir, 1);
+
+    char prompt_name[256];
+    read_venv_prompt(venv_dir, activate_path, prompt_name, sizeof(prompt_name));
+    if (prompt_name[0] != '\0') {
+        setenv("VIRTUAL_ENV_PROMPT", prompt_name, 1);
+    }
+
+    const char *pyhome = getenv("PYTHONHOME");
+    if (pyhome && *pyhome) {
+        setenv("_OLD_VIRTUAL_PYTHONHOME", pyhome, 1);
+        unsetenv("PYTHONHOME");
+    }
+
+    const char *disable = getenv("VIRTUAL_ENV_DISABLE_PROMPT");
+    if (!disable || !*disable) {
+        const char *old_ps1 = getenv("PS1");
+        setenv("_OLD_VIRTUAL_PS1", old_ps1 ? old_ps1 : "", 1);
+        const char *p = prompt_name[0] ? prompt_name : "venv";
+        const char *base_ps1 = old_ps1 ? old_ps1 : "";
+        size_t ps1_len = strlen(p) + strlen(base_ps1) + 4;
+        char *new_ps1 = painless_xmalloc(ps1_len);
+        snprintf(new_ps1, ps1_len, "(%s) %s", p, base_ps1);
+        setenv("PS1", new_ps1, 1);
+        free(new_ps1);
+    }
+
+    return 0;
+}
+
+static bool env_key_ignored(const char *key) {
+    return strcmp(key, "_") == 0 || strcmp(key, "SHLVL") == 0;
+}
+
+static int apply_env_snapshot(const char *env_path) {
+    int fd = open(env_path, O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return 0;
+    }
+
+    size_t sz = (size_t)st.st_size;
+    char *buf = painless_xmalloc(sz + 1);
+    size_t total = 0;
+    while (total < sz) {
+        ssize_t r = read(fd, buf + total, sz - total);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        total += (size_t)r;
+    }
+    close(fd);
+    buf[total] = '\0';
+
+    char **new_keys = NULL;
+    size_t new_count = 0, new_cap = 0;
+
+    size_t pos = 0;
+    while (pos < total) {
+        char *entry = buf + pos;
+        size_t elen = strlen(entry);
+        pos += elen + 1;
+        if (elen == 0) {
+            continue;
+        }
+        char *eq = strchr(entry, '=');
+        if (!eq || eq == entry) {
+            continue;
+        }
+        *eq = '\0';
+        const char *key = entry;
+        const char *val = eq + 1;
+
+        if (new_count == new_cap) {
+            new_cap = new_cap ? new_cap * 2 : 32;
+            new_keys = painless_xrealloc(new_keys, new_cap * sizeof(char *));
+        }
+        new_keys[new_count++] = entry;
+
+        if (env_key_ignored(key)) {
+            continue;
+        }
+        const char *cur = getenv(key);
+        if (!cur || strcmp(cur, val) != 0) {
+            setenv(key, val, 1);
+        }
+    }
+
+    /* Collect removed keys before calling unsetenv */
+    char **to_unset = NULL;
+    size_t unset_count = 0, unset_cap = 0;
+    for (char **e = environ; e && *e; e++) {
+        const char *eq = strchr(*e, '=');
+        if (!eq || eq == *e) {
+            continue;
+        }
+        size_t klen = (size_t)(eq - *e);
+        char *k = painless_strndup(*e, klen);
+        if (env_key_ignored(k)) {
+            free(k);
+            continue;
+        }
+        bool found = false;
+        for (size_t i = 0; i < new_count; i++) {
+            if (strcmp(new_keys[i], k) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (unset_count == unset_cap) {
+                unset_cap = unset_cap ? unset_cap * 2 : 8;
+                to_unset = painless_xrealloc(to_unset, unset_cap * sizeof(char *));
+            }
+            to_unset[unset_count++] = k;
+        } else {
+            free(k);
+        }
+    }
+
+    for (size_t i = 0; i < unset_count; i++) {
+        unsetenv(to_unset[i]);
+        free(to_unset[i]);
+    }
+    free(to_unset);
+    free(new_keys);
+    free(buf);
+    return 0;
+}
+
+static int source_posix_script(const Command *cmd) {
+    char resolved[PATH_MAX];
+    const char *script_arg = cmd->argv[1];
+    if (realpath(script_arg, resolved)) {
+        script_arg = resolved;
+    } else if (access(script_arg, R_OK) != 0) {
+        fprintf(stderr, "%s: %s: %s\n", cmd->argv[0], cmd->argv[1], strerror(errno));
+        return 1;
+    }
+
+    char tmp_path[] = "/tmp/painless_env_XXXXXX";
+    int tmp_fd = mkstemp(tmp_path);
+    if (tmp_fd < 0) {
+        perror("source: mkstemp");
+        return 1;
+    }
+    close(tmp_fd);
+
+    static const char *wrapper =
+        "painless_src=\"$1\"\n"
+        "painless_out=\"$2\"\n"
+        "shift 2\n"
+        ". \"$painless_src\" \"$@\"\n"
+        "painless_rc=$?\n"
+        "env -0 > \"$painless_out\" 2>/dev/null || true\n"
+        "exit \"$painless_rc\"\n";
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("source: fork");
+        unlink(tmp_path);
+        return 1;
+    }
+    if (pid == 0) {
+        size_t extra_args = cmd->argc > 2 ? cmd->argc - 2 : 0;
+        char **sargv = painless_xmalloc((extra_args + 7) * sizeof(char *));
+        size_t k = 0;
+        sargv[k++] = "/bin/sh";
+        sargv[k++] = "-c";
+        sargv[k++] = (char *)wrapper;
+        sargv[k++] = "painless_source";
+        sargv[k++] = (char *)script_arg;
+        sargv[k++] = tmp_path;
+        for (size_t i = 2; i < cmd->argc; i++) {
+            sargv[k++] = cmd->argv[i];
+        }
+        sargv[k] = NULL;
+        execv("/bin/sh", sargv);
+        fprintf(stderr, "source: /bin/sh: %s\n", strerror(errno));
+        _exit(127);
+    }
+
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0) {
+        if (errno == EINTR) continue;
+        unlink(tmp_path);
+        return 1;
+    }
+
+    apply_env_snapshot(tmp_path);
+    unlink(tmp_path);
+
+    if (WIFEXITED(wstatus)) return WEXITSTATUS(wstatus);
+    if (WIFSIGNALED(wstatus)) return 128 + WTERMSIG(wstatus);
+    return 1;
+}
+
 static int builtin_source(const Command *cmd) {
     if (cmd->argc < 2) {
         fprintf(stderr, "%s: filename argument required\n", cmd->argv[0]);
         return 1;
     }
-    return psl_eval_file(cmd->argv[1]);
+    const char *path = cmd->argv[1];
+    if (has_psl_extension(path)) {
+        return psl_eval_file(path);
+    }
+
+    char venv_dir[PATH_MAX];
+    char bin_dir[PATH_MAX];
+    if (detect_venv_activate(path, venv_dir, sizeof(venv_dir), bin_dir, sizeof(bin_dir))) {
+        return venv_activate(venv_dir, bin_dir, path);
+    }
+
+    return source_posix_script(cmd);
+}
+
+static int builtin_deactivate(const Command *cmd) {
+    bool nondestructive = (cmd->argc >= 2 && strcmp(cmd->argv[1], "nondestructive") == 0);
+    return venv_deactivate(nondestructive);
 }
 
 static int builtin_reread(void) {
@@ -501,7 +961,8 @@ static int builtin_help(void) {
         printf("  \033[1;32mtype NAME ...\033[0m     Describe how a command is resolved\n");
         printf("  \033[1;32mhistory\033[0m           Show command history\n");
         printf("  \033[1;32mjobs\033[0m              List background jobs\n");
-        printf("  \033[1;32msource / . FILE\033[0m   Execute a PSL script file\n");
+        printf("  \033[1;32msource / . FILE\033[0m   Execute a PSL script, venv activate, or shell script\n");
+        printf("  \033[1;32mdeactivate\033[0m        Deactivate the active virtual environment\n");
         printf("  \033[1;32mexec [-sh] FILE\033[0m   Run or transpile a PSL script (psl alias)\n");
         printf("  \033[1;32m~~ [ARGS...]\033[0m      Invoke this painless binary (e.g. ~~ -v, ~~ reread)\n");
         printf("  \033[1;32mreread\033[0m            Reload $USER_HOME/.painfile.ps\n");
@@ -526,7 +987,8 @@ static int builtin_help(void) {
     printf("  type NAME ...     Describe how a command is resolved\n");
     printf("  history           Show command history\n");
     printf("  jobs              List background jobs\n");
-    printf("  source / . FILE   Execute a PSL script file\n");
+    printf("  source / . FILE   Execute a PSL script, venv activate, or shell script\n");
+    printf("  deactivate        Deactivate the active virtual environment\n");
     printf("  exec [-sh] FILE   Run or transpile a PSL script (psl alias)\n");
     printf("  ~~ [ARGS...]      Invoke this painless binary (e.g. ~~ -v, ~~ reread)\n");
     printf("  reread            Reload $USER_HOME/.painfile.ps\n");
@@ -540,6 +1002,9 @@ static int builtin_help(void) {
 }
 
 static int builtin_exit(const Command *cmd) {
+    if (cmd->argc == 1 && is_venv_active()) {
+        return venv_deactivate(false);
+    }
     int code = g_shell.last_status;
     if (cmd->argc >= 2) {
         char *end = NULL;
@@ -572,6 +1037,7 @@ int painless_run_builtin(const Command *cmd) {
     if (strcmp(name, "history") == 0) return builtin_history();
     if (strcmp(name, "jobs") == 0)    return builtin_jobs();
     if (strcmp(name, "source") == 0 || strcmp(name, ".") == 0) return builtin_source(cmd);
+    if (strcmp(name, "deactivate") == 0) return builtin_deactivate(cmd);
     if (strcmp(name, "reread") == 0)  return builtin_reread();
     if (strcmp(name, "~~") == 0)      return builtin_self(cmd);
     if (strcmp(name, "exec") == 0)    return builtin_exec_psl(cmd);

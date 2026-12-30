@@ -613,7 +613,7 @@ static void collect_matches(const char *buf, size_t pos, size_t *out_start, size
     if (is_cmd) {
         static const char *const builtins[] = {
             "cd", "pwd", "echo", "export", "unset", "env",
-            "alias", "unalias", "type", "history", "source",
+            "alias", "unalias", "type", "history", "source", "deactivate",
             "reread", "~~", "exec", "clear", "help", "exit", "jobs", NULL
         };
         for (size_t i = 0; builtins[i]; i++) {

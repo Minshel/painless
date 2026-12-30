@@ -180,10 +180,45 @@ static void load_config_file(void) {
     free(path);
 }
 
+static void format_venv_prefix(char *out, size_t size) {
+    out[0] = '\0';
+    size_t used = 0;
+
+    const char *esh = getenv("ESH_ACTIVE");
+    if (esh && *esh && strcmp(esh, "0") != 0) {
+        const char *esh_label = getenv("ESH_PROMPT");
+        if (!esh_label || !*esh_label) {
+            esh_label = "ephemeral";
+        }
+        int n = snprintf(out + used, size - used, "\033[1;33m(%s)\033[0m ", esh_label);
+        if (n > 0 && (size_t)n < size - used) {
+            used += (size_t)n;
+        }
+    }
+
+    const char *disable = getenv("VIRTUAL_ENV_DISABLE_PROMPT");
+    if (disable && *disable) {
+        return;
+    }
+    const char *venv = getenv("VIRTUAL_ENV");
+    if (!venv || !*venv) {
+        return;
+    }
+    const char *name = getenv("VIRTUAL_ENV_PROMPT");
+    if (!name || !*name) {
+        const char *slash = strrchr(venv, '/');
+        name = (slash && slash[1] != '\0') ? slash + 1 : venv;
+    }
+    snprintf(out + used, size - used, "\033[1;32m(%s)\033[0m ", name);
+}
+
 static void build_prompt(char *out, size_t size) {
+    char venv_prefix[320];
+    format_venv_prefix(venv_prefix, sizeof(venv_prefix));
+
     char *custom = psl_eval_prefix();
     if (custom) {
-        snprintf(out, size, "%s", custom);
+        snprintf(out, size, "%s%s", venv_prefix, custom);
         free(custom);
         return;
     }
@@ -205,7 +240,7 @@ static void build_prompt(char *out, size_t size) {
     }
 
     const char *color = (g_shell.last_status == 0) ? "\033[1;32m" : "\033[1;31m";
-    snprintf(out, size, "\033[1;36mpainless\033[0m %s %s>\033[0m ", dir, color);
+    snprintf(out, size, "%s\033[1;36mpainless\033[0m %s %s>\033[0m ", venv_prefix, dir, color);
 }
 
 static void cleanup_shell(void) {

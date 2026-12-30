@@ -94,6 +94,46 @@ static void expand_var(StrBuf *sb, const char **pp) {
             snprintf(numbuf, sizeof(numbuf), "%ld", (long)getpid());
             sb_append(sb, numbuf);
         } else if (len > 0) {
+            /* Support basic POSIX parameter expansions: :-, -, :+, + */
+            size_t name_len = 0;
+            while (name_len < len && (isalnum((unsigned char)start[name_len]) || start[name_len] == '_')) {
+                name_len++;
+            }
+            if (name_len > 0 && name_len < len &&
+                (start[name_len] == ':' || start[name_len] == '-' || start[name_len] == '+')) {
+                bool check_empty = false;
+                size_t op_pos = name_len;
+                if (start[op_pos] == ':' && op_pos + 1 < len) {
+                    check_empty = true;
+                    op_pos++;
+                }
+                char op = start[op_pos];
+                if (op == '-' || op == '+') {
+                    char *name = painless_strndup(start, name_len);
+                    const char *val = getenv(name);
+                    free(name);
+                    bool is_set = check_empty ? (val && *val) : (val != NULL);
+                    const char *word = start + op_pos + 1;
+                    size_t word_len = (size_t)((start + len) - word);
+                    if (op == '-') {
+                        if (is_set) {
+                            sb_append(sb, val);
+                        } else if (word_len > 0) {
+                            char *def = painless_strndup(word, word_len);
+                            sb_append(sb, def);
+                            free(def);
+                        }
+                    } else {
+                        if (is_set && word_len > 0) {
+                            char *alt = painless_strndup(word, word_len);
+                            sb_append(sb, alt);
+                            free(alt);
+                        }
+                    }
+                    *pp = p + 1;
+                    return;
+                }
+            }
             char *name = painless_strndup(start, len);
             const char *val = getenv(name);
             if (val) {
