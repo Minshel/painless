@@ -39,6 +39,7 @@ typedef enum {
     PSL_TOK_RBRACE,     /* }   */
     PSL_TOK_LBRACKET,   /* [   */
     PSL_TOK_RBRACKET,   /* ]   */
+    PSL_TOK_QUESTION,   /* ?   */
 
     PSL_TOK_EQ,         /* =   */
     PSL_TOK_EQEQ,       /* ==  */
@@ -201,6 +202,7 @@ struct PslStmt {
             char    *name;
             char   **params;
             size_t   param_count;
+            bool     has_variadic;
             PslBlock body;
         } func;
         struct {

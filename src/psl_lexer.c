@@ -221,6 +221,7 @@ PslTokList psl_lex(const char *src, int *err) {
             case '}': single = PSL_TOK_RBRACE;   break;
             case '[': single = PSL_TOK_LBRACKET; break;
             case ']': single = PSL_TOK_RBRACKET; break;
+            case '?': single = PSL_TOK_QUESTION; break;
             case '=': single = PSL_TOK_EQ;       break;
             case '<': single = PSL_TOK_LT;       break;
             case '>': single = PSL_TOK_GT;       break;

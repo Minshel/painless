@@ -319,6 +319,67 @@ static char *format_printf(const char *fmt, const PslVal *args, size_t arg_count
 static PslVal eval_expr(const PslExpr *e);
 static void   exec_block(const PslBlock *blk);
 
+static char *join_variadic_args(const PslVal *args, size_t start, size_t arg_count) {
+    size_t cap = 64;
+    size_t len = 0;
+    char *out = painless_xmalloc(cap);
+    out[0] = '\0';
+
+    for (size_t i = start; i < arg_count; i++) {
+        char *s = val_to_cstr(&args[i]);
+        size_t slen = strlen(s);
+        size_t need = len + (i > start ? 1 : 0) + slen + 1;
+        if (need > cap) {
+            while (cap < need) cap *= 2;
+            out = painless_xrealloc(out, cap);
+        }
+        if (i > start) {
+            out[len++] = ' ';
+        }
+        memcpy(out + len, s, slen);
+        len += slen;
+        out[len] = '\0';
+        free(s);
+    }
+    return out;
+}
+
+static bool needs_shell_quote(const char *s) {
+    if (!s || !*s) {
+        return true;
+    }
+    for (const char *p = s; *p; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+            *p == '\'' || *p == '"' || *p == '\\' || *p == '$' ||
+            *p == '`' || *p == ';' || *p == '&' || *p == '|' ||
+            *p == '<' || *p == '>' || *p == '(' || *p == ')') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static char *shell_quote_arg(const char *s) {
+    if (!needs_shell_quote(s)) {
+        return painless_strdup(s);
+    }
+    size_t cap = strlen(s) * 4 + 3;
+    char *out = painless_xmalloc(cap);
+    size_t len = 0;
+    out[len++] = '\'';
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'') {
+            memcpy(out + len, "'\\''", 4);
+            len += 4;
+        } else {
+            out[len++] = *p;
+        }
+    }
+    out[len++] = '\'';
+    out[len] = '\0';
+    return out;
+}
+
 static PslVal call_user_func(PslFunc *fn, const PslVal *args, size_t arg_count) {
     size_t saved_vars = g_psl.var_count;
     FlowKind saved_flow = g_psl.flow;
@@ -327,8 +388,17 @@ static PslVal call_user_func(PslFunc *fn, const PslVal *args, size_t arg_count) 
     g_psl.ret_val = val_none();
 
     /* Push parameters as local variables */
-    for (size_t i = 0; i < fn->decl->u.func.param_count; i++) {
-        PslVal pv = (i < arg_count) ? val_copy(&args[i]) : val_none();
+    size_t pcount = fn->decl->u.func.param_count;
+    bool has_var = fn->decl->u.func.has_variadic;
+    for (size_t i = 0; i < pcount; i++) {
+        PslVal pv;
+        if (has_var && i + 1 == pcount) {
+            char *joined = join_variadic_args(args, i, arg_count);
+            pv = val_str(joined);
+            free(joined);
+        } else {
+            pv = (i < arg_count) ? val_copy(&args[i]) : val_none();
+        }
         if (g_psl.var_count == g_psl.var_cap) {
             g_psl.var_cap = g_psl.var_cap ? g_psl.var_cap * 2 : 16;
             g_psl.vars = painless_xrealloc(g_psl.vars, g_psl.var_cap * sizeof(PslVar));
@@ -887,11 +957,19 @@ int psl_call_alias_func(const char *name, char *const *argv, size_t argc) {
         return 127;
     }
     size_t ac = (argc > 1) ? argc - 1 : 0;
+    size_t pcount = fn->decl->u.func.param_count;
+    bool has_var = fn->decl->u.func.has_variadic;
     PslVal *args = NULL;
     if (ac > 0) {
         args = painless_xmalloc(ac * sizeof(PslVal));
         for (size_t i = 0; i < ac; i++) {
-            args[i] = val_str(argv[i + 1]);
+            if (has_var && pcount > 0 && i >= pcount - 1) {
+                char *quoted = shell_quote_arg(argv[i + 1]);
+                args[i] = val_str(quoted);
+                free(quoted);
+            } else {
+                args[i] = val_str(argv[i + 1]);
+            }
         }
     }
     g_psl.err = 0;

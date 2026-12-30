@@ -378,6 +378,7 @@ static PslStmt *parse_func_decl(Parser *p, char **attrs, size_t attr_count, bool
 
     char **params = NULL;
     size_t param_count = 0, param_cap = 0;
+    bool has_variadic = false;
     if (peek(p)->type != PSL_TOK_RPAREN) {
         for (;;) {
             if (peek(p)->type != PSL_TOK_IDENT) {
@@ -390,6 +391,16 @@ static PslStmt *parse_func_decl(Parser *p, char **attrs, size_t attr_count, bool
                 params = painless_xrealloc(params, param_cap * sizeof(char *));
             }
             params[param_count++] = painless_strdup(pt->text);
+            if (match(p, PSL_TOK_LBRACKET)) {
+                expect(p, PSL_TOK_QUESTION, "expected '?' in variadic parameter '[?]'");
+                expect(p, PSL_TOK_RBRACKET, "expected ']' after '?' in variadic parameter");
+                has_variadic = true;
+                if (peek(p)->type == PSL_TOK_COMMA) {
+                    parse_error(p, "variadic parameter '[?]' must be the last parameter");
+                    break;
+                }
+                break;
+            }
             if (!match(p, PSL_TOK_COMMA)) {
                 break;
             }
@@ -406,6 +417,7 @@ static PslStmt *parse_func_decl(Parser *p, char **attrs, size_t attr_count, bool
     s->u.func.name = painless_strdup(name->text);
     s->u.func.params = params;
     s->u.func.param_count = param_count;
+    s->u.func.has_variadic = has_variadic;
     s->u.func.body = body;
     return s;
 }
